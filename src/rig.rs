@@ -55,6 +55,11 @@ struct State {
     head_speed: Vec2,
 }
 
+/// Under a mirrored parent a bone turns the other way.
+fn side(bones: &[Bone], pose: &Pose, i: usize) -> f64 {
+    if bones[i].parent.is_some_and(|p| pose[p].determinant() < 0.0) { -1.0 } else { 1.0 }
+}
+
 pub fn solve(scene: &Scene, clip: &Clip) -> Motion {
     let bones = &scene.bones;
     let mut pose = Vec::with_capacity(bones.len());
@@ -81,7 +86,7 @@ pub fn solve(scene: &Scene, clip: &Clip) -> Motion {
         }
         for a in &clip.aims {
             let above = bones[a.bone].parent.map_or(0.0, |p| turn(&pose[p]));
-            local[a.bone].rot = wrap(a.rot.at(t, clip.duration).to_radians() - above);
+            local[a.bone].rot = side(bones, pose, a.bone) * wrap(a.rot.at(t, clip.duration).to_radians() - above);
             compose(bones, local, pose);
         }
     };
@@ -169,13 +174,16 @@ fn reach(bones: &[Bone], ids: &[usize], goal: Point, bend: f64, local: &mut [Loc
     if let [a, b] = *ids {
         let (p0, p1, p2) = (joint(pose, 0), joint(pose, 1), tip(pose));
         let (l1, l2) = (p0.distance(p1), p1.distance(p2));
-        let d = p0.distance(goal).clamp((l1 - l2).abs() + 1e-6, l1 + l2 - 1e-6);
+        let d = p0.distance(goal).min(l1 + l2 - 1e-6).max((l1 - l2).abs() + 1e-6);
+        if l1 < 1e-3 || !(l1 + l2 + d).is_finite() {
+            return;
+        }
         let inner = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0).acos();
         let want = (goal - p0).atan2() - inner * bend;
-        local[a].rot += wrap(want - (p1 - p0).atan2());
+        local[a].rot += side(bones, pose, a) * wrap(want - (p1 - p0).atan2());
         compose(bones, local, pose);
         let (p1, p2) = (joint(pose, 1), tip(pose));
-        local[b].rot += wrap((goal - p1).atan2() - (p2 - p1).atan2());
+        local[b].rot += side(bones, pose, b) * wrap((goal - p1).atan2() - (p2 - p1).atan2());
         compose(bones, local, pose);
         return;
     }
@@ -183,7 +191,7 @@ fn reach(bones: &[Bone], ids: &[usize], goal: Point, bend: f64, local: &mut [Loc
         for i in (0..ids.len()).rev() {
             let j = joint(pose, i);
             let d = wrap((goal - j).atan2() - (tip(pose) - j).atan2());
-            local[ids[i]].rot += d.clamp(-0.4, 0.4);
+            local[ids[i]].rot += side(bones, pose, ids[i]) * d.clamp(-0.4, 0.4);
             compose(bones, local, pose);
         }
         if tip(pose).distance(goal) < 0.05 {

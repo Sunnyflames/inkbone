@@ -75,6 +75,7 @@ const OPS: [&str; 26] = [
 ];
 
 fn lex(src: &str) -> Res<Vec<(Tok, usize)>> {
+    let src = src.trim_start_matches('\u{feff}');
     let b = src.as_bytes();
     let (mut i, mut line) = (0, 1);
     let mut out: Vec<(Tok, usize)> = vec![];
@@ -126,8 +127,8 @@ fn lex(src: &str) -> Res<Vec<(Tok, usize)>> {
                     }
                 }
                 match src[start..i].parse() {
-                    Ok(n) => out.push((Tok::Num(n), line)),
-                    Err(_) => return err(line, format!("`{}` is not a number", &src[start..i])),
+                    Ok(n) if f64::is_finite(n) => out.push((Tok::Num(n), line)),
+                    _ => return err(line, format!("`{}` is not a number", &src[start..i])),
                 }
             }
             _ if c.is_ascii_alphabetic() || c == b'_' => {
@@ -186,6 +187,11 @@ fn lex(src: &str) -> Res<Vec<(Tok, usize)>> {
 pub fn parse(src: &str) -> Res<Vec<Stmt>> {
     let mut p = Parser { t: lex(src)?, i: 0, depth: 0 };
     p.stmts(&Tok::End)
+}
+
+fn chain_limit(n: &mut usize, line: usize) -> Res<()> {
+    *n += 1;
+    if *n > 500 { err(line, "more than 500 steps in one expression, split it up") } else { Ok(()) }
 }
 
 struct Parser {
@@ -304,19 +310,26 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Res<Expr> {
+        self.deeper(|p| p.pipe())
+    }
+
+    /// Runs a part that may call itself, but not endlessly.
+    fn deeper(&mut self, f: impl FnOnce(&mut Self) -> Res<Expr>) -> Res<Expr> {
         self.depth += 1;
         if self.depth > 100 {
             return err(self.line(), "the expression is nested too deeply");
         }
-        let r = self.pipe();
+        let r = f(self);
         self.depth -= 1;
         r
     }
 
     fn pipe(&mut self) -> Res<Expr> {
         let mut left = self.ternary()?;
+        let mut n = 0;
         while self.eat("|") {
             let line = self.line();
+            chain_limit(&mut n, line)?;
             let name = self.ident()?;
             let mut args = vec![Arg { name: None, value: left }];
             if self.eat("(") {
@@ -335,7 +348,7 @@ impl Parser {
             if !self.word("else") {
                 return err(self.line(), "`a if condition else b` is missing its `else`");
             }
-            let b = self.ternary()?;
+            let b = self.deeper(|p| p.ternary())?;
             return Ok(Expr { kind: Kind::If(Box::new(c), Box::new(a), Box::new(b)), line });
         }
         Ok(a)
@@ -350,9 +363,10 @@ impl Parser {
         if level == 2 && matches!(self.peek(), Tok::Id(s) if s == "not") {
             let line = self.line();
             self.next();
-            return Ok(Expr { kind: Kind::Not(Box::new(self.binary(2)?)), line });
+            return Ok(Expr { kind: Kind::Not(Box::new(self.deeper(|p| p.binary(2))?)), line });
         }
         let mut left = self.binary(level + 1)?;
+        let mut n = 0;
         loop {
             let hit = LEVELS[level].iter().find(|o| match self.peek() {
                 Tok::Op(p) => p == *o,
@@ -361,6 +375,7 @@ impl Parser {
             });
             let Some(op) = hit else { return Ok(left) };
             let line = self.line();
+            chain_limit(&mut n, line)?;
             self.next();
             let right = self.binary(level + 1)?;
             left = Expr { kind: Kind::Bin(op, Box::new(left), Box::new(right)), line };
@@ -370,17 +385,12 @@ impl Parser {
     fn unary(&mut self) -> Res<Expr> {
         let line = self.line();
         if self.eat("-") {
-            self.depth += 1;
-            if self.depth > 100 {
-                return err(line, "the expression is nested too deeply");
-            }
-            let e = self.unary();
-            self.depth -= 1;
+            let e = self.deeper(|p| p.unary());
             return Ok(Expr { kind: Kind::Neg(Box::new(e?)), line });
         }
         let base = self.postfix()?;
         if self.eat("**") {
-            let p = self.unary()?;
+            let p = self.deeper(|p| p.unary())?;
             return Ok(Expr { kind: Kind::Bin("**", Box::new(base), Box::new(p)), line });
         }
         Ok(base)
@@ -388,8 +398,10 @@ impl Parser {
 
     fn postfix(&mut self) -> Res<Expr> {
         let mut e = self.atom()?;
+        let mut n = 0;
         while *self.peek() == Tok::Op("[") {
             let line = self.line();
+            chain_limit(&mut n, line)?;
             self.next();
             let i = self.expr()?;
             self.expect("]")?;

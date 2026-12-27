@@ -25,20 +25,20 @@ const TABLE: &[(&str, &str)] = &[
     ("fill", "shape paint"),
     ("stroke", "shape paint width?"),
     ("brush", "shape paint width? start? end?"),
-    ("linear", "from to_or_colors colors?"),
-    ("radial", "center_or_colors r? colors?"),
+    ("linear", "from to? colors?"),
+    ("radial", "center? r? colors?"),
     ("rgb", "r g b a?"),
     ("hsl", "h s l a?"),
     ("mix", "a b t?"),
-    ("fade", "color a"),
+    ("fade", "color alpha"),
     // looks
-    ("opacity", "shape value"),
+    ("opacity", "shape v"),
     ("blend", "shape mode"),
     ("blur", "shape r"),
     ("glow", "shape r color strength?"),
     ("shadow", "shape x y r color?"),
-    ("clip_to", "shape by"),
-    ("inside", "shape over mode?"),
+    ("clip_to", "shape other"),
+    ("inside", "shape other mode?"),
     ("shade", "shape paint mode?"),
     ("grain", "shape amount? size? seed?"),
     // place
@@ -104,6 +104,9 @@ pub fn hint<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> String {
         }
         row[b.len()]
     };
+    if name.len() > 40 {
+        return String::new();
+    }
     match known.map(|k| (distance(name, k), k)).min() {
         Some((d, k)) if d <= 1 + name.len() / 4 => format!(", did you mean `{k}`?"),
         _ => String::new(),
@@ -130,6 +133,11 @@ impl Args {
         let mut v: Vec<Option<Value>> = pos.into_iter().map(Some).collect();
         v.resize_with(params.len(), || None);
         for (n, x) in named {
+            let n = match (name, &*n) {
+                (&"linear", "angle") => "from".to_string(),
+                (&"range", "n") => "a".to_string(),
+                _ => n,
+            };
             let Some(i) = params.iter().position(|p| *p == n) else {
                 return err(line, format!("{name} has no `{n}`. Usage: {}", usage()));
             };
@@ -158,7 +166,16 @@ impl Args {
     fn num(&self, i: usize, default: f64) -> Res<f64> {
         match &self.v[i] {
             None => Ok(default),
-            Some(Value::Num(n)) if n.is_finite() => Ok(*n),
+            Some(Value::Num(n)) if n.is_finite() => {
+                const FREE: [&str; 17] = [
+                    "sin", "cos", "tan", "atan2", "sqrt", "abs", "floor", "round", "rad", "min", "max", "clamp",
+                    "lerp", "rand", "mix", "noise", "strands",
+                ];
+                if n.abs() > LARGEST && !FREE.contains(&self.name) {
+                    return self.say(format!("`{}` is far too large: {n}", self.params[i]));
+                }
+                Ok(*n)
+            }
             Some(Value::Track(_)) => self.say(format!("`{}` cannot be animated", self.params[i])),
             _ => self.fail(i, "a finite number"),
         }
@@ -235,6 +252,7 @@ impl Args {
                 },
             });
         }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(out)
     }
     fn paint(&self, i: usize) -> Res<Paint> {
@@ -261,6 +279,9 @@ impl Args {
                 Value::Shape(s) => out.push(s.clone()),
                 Value::List(l) => out.extend(self.shapes(l)?),
                 v => return self.say(format!("expected shapes, found {} in the list", v.kind())),
+            }
+            if out.len() > MANY {
+                return self.say(format!("more than {MANY} shapes"));
             }
         }
         Ok(out)
@@ -312,7 +333,7 @@ impl Args {
 fn as_point(v: &Value) -> Option<Point> {
     match v {
         Value::List(l) => match l.as_slice() {
-            [Value::Num(x), Value::Num(y)] if x.is_finite() && y.is_finite() => Some(Point::new(*x, *y)),
+            [Value::Num(x), Value::Num(y)] if x.abs() <= LARGEST && y.abs() <= LARGEST => Some(Point::new(*x, *y)),
             _ => None,
         },
         _ => None,
@@ -329,6 +350,23 @@ fn as_color(v: &Value) -> Option<Rgba> {
 
 fn geo(path: BezPath) -> Value {
     Value::Shape(Arc::new(Shape::Geo(Geo { path, fill: None, stroke: None, brush: None })))
+}
+
+/// Most shapes in one part.
+const MANY: usize = 200_000;
+
+/// Shared shapes count every time they appear, because each one is drawn.
+fn within(s: &Shape, left: &mut usize) -> bool {
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    match s {
+        Shape::Geo(_) | Shape::Strands(_) => true,
+        Shape::Group(v) => v.iter().all(|s| within(s, left)),
+        Shape::Fx(c, Fx::Inside(o, _) | Fx::Clip(o)) => within(c, left) && within(o, left),
+        Shape::Fx(c, _) => within(c, left),
+    }
 }
 
 /// Changes the paint of a shape. Inside a group only parts without any paint change.
@@ -351,6 +389,18 @@ fn repaint(s: &Arc<Shape>, direct: bool, f: &dyn Fn(&mut Geo)) -> Arc<Shape> {
         },
         Shape::Strands(_) => return s.clone(),
     })
+}
+
+/// The shape under any `move`, `rot`, `scale` and `bind`.
+fn core(s: &Shape) -> &Shape {
+    match s {
+        Shape::Fx(c, Fx::Move(..) | Fx::Rotate(..) | Fx::Scale(..) | Fx::Bind(_)) => core(c),
+        s => s,
+    }
+}
+
+fn finished(s: &Shape) -> bool {
+    matches!(core(s), Shape::Fx(..) | Shape::Strands(_))
 }
 
 fn unpainted(s: &Shape) -> usize {
@@ -412,7 +462,14 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
     // group(a, b, c) and group([a, b, c]) both work.
     let pos = if name == "group" && pos.len() != 1 { vec![Value::list(pos)] } else { pos };
     let a = Args::bind(name, pos, named, line)?;
-    let fx = |f: Fx| -> Res<Value> { Ok(Value::Shape(Arc::new(Shape::Fx(a.shape(0)?, f)))) };
+    let fx = |f: Fx| -> Res<Value> {
+        if !matches!(f, Fx::Move(..) | Fx::Rotate(..) | Fx::Scale(..) | Fx::Bind(_))
+            && matches!(core(&*a.shape(0)?), Shape::Fx(_, Fx::Blend(_)))
+        {
+            return a.say("put blend(...) after the other looks, here it would have no effect");
+        }
+        Ok(Value::Shape(Arc::new(Shape::Fx(a.shape(0)?, f))))
+    };
     let center = |i: usize| -> Res<Point> {
         Ok(match a.point(i)? {
             Some(p) => p,
@@ -435,6 +492,9 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             let shape = a.shape(0)?;
             let n = it.scene.draws.len() + 1;
             let name = a.text(1)?.map_or_else(|| format!("part {n} (line {line})"), str::to_string);
+            if !within(&shape, &mut { MANY }) {
+                return a.say(format!("more than {MANY} shapes"));
+            }
             let bare = unpainted(&shape);
             if bare > 0 {
                 it.scene.warnings.push(format!(
@@ -459,7 +519,13 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
         }
         "poly" => geo(rounded(&a.points(0, 3)?, a.at_least(1, 0.0, 0.0)?)),
         "path" => match BezPath::from_svg(a.text(0)?.unwrap_or("")) {
-            Ok(p) if p.is_finite() && !p.elements().is_empty() => geo(p),
+            Ok(p) if p.is_finite() && !p.elements().is_empty() => {
+                let b = p.bounding_box();
+                if b.x0.min(b.y0) < -LARGEST || b.x1.max(b.y1) > LARGEST {
+                    return a.say("the path is far too large");
+                }
+                geo(p)
+            }
             Ok(_) => return a.say("the path is empty"),
             Err(e) => return a.say(format!("not a valid SVG path: {e}")),
         },
@@ -496,6 +562,13 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             })))
         }
 
+        "fill" | "stroke" | "brush" | "clip_to" if !within(&*a.shape(0)?, &mut { MANY }) => {
+            return a.say(format!("more than {MANY} shapes"));
+        }
+        // Paint belongs on the bare shape. After a blur or a glow it would silently do nothing.
+        "fill" | "stroke" | "brush" if finished(&*a.shape(0)?) => {
+            return a.say("must come before blur, glow, shade, opacity and the like, and does not work on strands");
+        }
         "fill" => {
             let p = a.paint(1)?;
             Value::Shape(repaint(&a.shape(0)?, true, &|g| g.fill = Some(p.clone())))
@@ -509,14 +582,18 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             let (s, e) = (a.num(3, 1.0)?.clamp(0.0, 1.0), a.num(4, 1.0)?.clamp(0.0, 1.0));
             Value::Shape(repaint(&a.shape(0)?, true, &|g| g.brush = Some((p.clone(), w, s, e))))
         }
-        "linear" => Value::Paint(Arc::new(match (&a.v[0], &a.v[2]) {
-            (Some(Value::Num(angle)), None) => Paint::LinearBox(*angle, a.stops(1)?),
-            (Some(Value::List(_)), Some(_)) => Paint::Linear(a.point(0)?.unwrap(), a.point(1)?.unwrap(), a.stops(2)?),
+        "linear" => Value::Paint(Arc::new(match (&a.v[0], &a.v[1], &a.v[2]) {
+            (Some(Value::Num(_)), Some(_), None) => Paint::LinearBox(a.num(0, 0.0)?, a.stops(1)?),
+            (Some(Value::Num(_)), None, Some(_)) => Paint::LinearBox(a.num(0, 0.0)?, a.stops(2)?),
+            (Some(Value::List(_)), Some(_), Some(_)) => {
+                Paint::Linear(a.point(0)?.unwrap(), a.point(1)?.unwrap(), a.stops(2)?)
+            }
             _ => return a.say("use linear(angle, colors) or linear((x0, y0), (x1, y1), colors)"),
         })),
-        "radial" => Value::Paint(Arc::new(match (&a.v[1], &a.v[2]) {
-            (None, None) => Paint::RadialBox(Point::new(0.5, 0.5), 0.5, a.stops(0)?),
-            (Some(_), Some(_)) => Paint::Radial(a.point(0)?.unwrap(), a.at_least(1, 0.0, 0.0)?, a.stops(2)?),
+        "radial" => Value::Paint(Arc::new(match (&a.v[0], &a.v[1], &a.v[2]) {
+            (Some(_), None, None) => Paint::RadialBox(Point::new(0.5, 0.5), 0.5, a.stops(0)?),
+            (None, None, Some(_)) => Paint::RadialBox(Point::new(0.5, 0.5), 0.5, a.stops(2)?),
+            (Some(_), Some(_), Some(_)) => Paint::Radial(a.point(0)?.unwrap(), a.at_least(1, 0.0, 0.0)?, a.stops(2)?),
             _ => return a.say("use radial(colors) or radial((x, y), r, colors)"),
         })),
         "rgb" => {
@@ -584,6 +661,9 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             if head.distance(tail) < 0.5 {
                 return a.say(format!("\"{name}\" has no length, head and tail are the same point"));
             }
+            if it.scene.bones.len() >= 1000 {
+                return a.say("more than 1000 bones");
+            }
             it.scene.bones.push(Bone { name, parent, head, tail });
             Value::None
         }
@@ -604,6 +684,8 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
                 return a.say("duration must be 0.01 to 60 seconds and fps 1 to 120");
             }
             it.open_clip = true;
+            // A whole number of frames fills the clip exactly.
+            let fps = (duration * fps).round().max(1.0) / duration;
             it.scene.clips.push(Clip { name, duration, fps, looped: a.flag(3, true)?, ..Default::default() });
             Value::None
         }
@@ -687,6 +769,9 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
                 let Some(p) = pair else {
                     return a.say(format!("key {} must be (seconds, number) or (seconds, (x, y))", i + 1));
                 };
+                if p.1.iter().chain([&p.0]).any(|v| v.abs() > LARGEST || v.is_nan()) {
+                    return a.say(format!("key {} is far too large", i + 1));
+                }
                 if let Some(l) = out.last() {
                     if l.0 >= p.0 {
                         return a.say(format!("the times must rise, but {} follows {}", p.0, l.0));

@@ -108,7 +108,8 @@ impl<'a> Frame<'a> {
             }
             Shape::Group(v) => v.iter().filter_map(|s| self.reach(s, maps)).reduce(|a, b| a.union(b)),
             Shape::Fx(c, fx) => {
-                let far = |r: f64| (r * self.scale).max(0.0) * 2.6 + 3.0;
+                let largest = (self.scene.width + self.scene.height) * self.scale;
+                let far = |r: f64| (r * self.scale).clamp(0.0, largest) * 2.6 + 3.0;
                 Some(match fx {
                     Fx::Move(..) | Fx::Rotate(..) | Fx::Scale(..) => {
                         return self.reach(c, &with(Map::Fixed(self.place(fx)?)));
@@ -274,10 +275,11 @@ impl<'a> Frame<'a> {
             out.p.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
         }
         if let Some((p, w)) = &g.stroke
+            && w * size > 0.0
             && let Some(p) = self.paint(p, bounds, maps, alpha)
         {
             let s = Stroke {
-                width: (w * size) as f32,
+                width: (w * size).min(1e5) as f32,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Default::default()
@@ -351,7 +353,8 @@ impl<'a> Frame<'a> {
             // A single painted outline needs no layer of its own.
             return self.geo(g, maps, self.val(v).clamp(0.0, 1.0), out);
         }
-        let px = |v: f64| (v * self.scale).max(0.0);
+        let largest = (self.scene.width + self.scene.height) * self.scale;
+        let px = |v: f64| (v * self.scale).clamp(0.0, largest);
         let pad = match fx {
             Fx::Blur(r) | Fx::Glow(r, ..) => px(self.val(r)) * 2.6 + 3.0,
             Fx::Shadow(_, _, r, _) => px(*r) * 2.6 + 3.0,
@@ -366,7 +369,7 @@ impl<'a> Frame<'a> {
                 let mut g = Layer { p: tinted(&l.p, *color), ..l };
                 blur(&mut g.p, px(self.val(r)));
                 // More than 1 lays the light on several times.
-                let mut s = self.val(strength).clamp(0.0, 20.0);
+                let mut s = self.val(strength).clamp(0.0, 10.0);
                 while s > 0.0 {
                     put(out, &g, s.min(1.0), Blend::Screen);
                     s -= 1.0;
@@ -529,6 +532,11 @@ fn subpaths(p: &BezPath) -> Vec<BezPath> {
 }
 
 fn skia_path(p: &BezPath) -> Option<tiny_skia::Path> {
+    // The rasterizer cannot work with coordinates that are far too large.
+    let b = p.bounding_box();
+    if ![b.x0, b.x1, b.y0, b.y1].iter().all(|v| v.abs() <= 2e6) {
+        return None;
+    }
     let mut b = PathBuilder::new();
     for e in p.elements() {
         use kurbo::PathEl::*;
@@ -752,6 +760,7 @@ fn noise(x: u32, y: u32, seed: u32) -> f32 {
 }
 
 fn grain(l: &mut Layer, amount: f64, size: f64, seed: f64) {
+    let seed = (hash(seed) * u32::MAX as f64) as u32;
     let w = l.p.width();
     let (ox, oy) = (l.x as u32, l.y as u32);
     for (i, p) in l.p.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -759,7 +768,7 @@ fn grain(l: &mut Layer, amount: f64, size: f64, seed: f64) {
             continue;
         }
         let (x, y) = (i as u32 % w + ox, i as u32 / w + oy);
-        let n = noise((x as f64 / size) as u32, (y as f64 / size) as u32, seed as u32);
+        let n = noise((x as f64 / size) as u32, (y as f64 / size) as u32, seed);
         let k = 1.0 + (n - 0.5) * 2.0 * amount as f32;
         let a = p[3] as f32;
         for v in &mut p[..3] {

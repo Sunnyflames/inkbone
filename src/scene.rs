@@ -186,6 +186,9 @@ impl Track {
     }
 }
 
+/// No coordinate, size or angle may be larger.
+pub const LARGEST: f64 = 1e6;
+
 /// A number that may change over time.
 #[derive(Clone, Debug)]
 pub enum Val {
@@ -195,10 +198,11 @@ pub enum Val {
 
 impl Val {
     pub fn at(&self, t: f64, dur: f64) -> f64 {
-        match self {
+        let v = match self {
             Val::C(v) => *v,
             Val::T(k, dim) => k.at(t, dur, *dim),
-        }
+        };
+        if v.is_finite() { v.clamp(-LARGEST, LARGEST) } else { 0.0 }
     }
 }
 

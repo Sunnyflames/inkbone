@@ -81,9 +81,9 @@ On a group these paint only the members that have no paint yet.
 
 ## Looks
 
-Order matters, each step works on the result so far.
+Order matters, each step works on the result so far. Paint first, looks after that.
 
-- `| opacity(v)`, `| blur(r)`, `| blend(mode)` against everything below.
+- `| opacity(v)`, `| blur(r)`, `| blend(mode)` against everything below, as the last look.
 - `| glow(r, color, strength=1)` light around the shape. `| shadow(x, y, r, color="#0008")`.
 - `| shade(paint, mode="normal")` paints over the shape and keeps its outline. The quickest way to form and light.
 - `| inside(other, mode="normal")` shows the painted shape `other` only where the shape is: folds, patterns, blurred shadows on a face.
@@ -105,7 +105,7 @@ Soft light and shadow: `face | inside(ellipse(...) | fill("#000") | blur(20) | o
   Without a parent it stands on its own, there may be several of these.
 - `shape | bind("arm")` moves with one bone and stays stiff.
 - `shape | bind(["upper", "fore"], sharpness=4)` bends. The nearest bones pull the most, a higher value bends more sharply.
-  Gradients and light bend along. Hair: bind to the head and to its chain, so the roots stay in place.
+  Gradients move along with the shape and stay straight. Hair: bind to the head and to its chain, so the roots stay in place.
 - The binding closest to the shape wins. So `group(a | bind("hand"), b) | bind("arm")` works.
 
 ## Movement

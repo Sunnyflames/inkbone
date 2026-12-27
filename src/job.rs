@@ -4,7 +4,7 @@ use crate::render::{Frame, painted, pixel_size};
 use crate::scene::{Clip, Scene};
 use crate::{eval, rig};
 use serde_json::{Value as Json, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
@@ -21,6 +21,8 @@ pub struct Options {
     pub moments: Option<usize>,
     /// Bones whose tips are listed for every frame.
     pub trace: Vec<String>,
+    /// Nothing may be written outside of this folder.
+    pub root: Option<PathBuf>,
     /// Leave out the checks that render the scene.
     pub quick: bool,
 }
@@ -33,7 +35,7 @@ pub struct Job {
 }
 
 /// All frames of these clips at this size must fit into memory.
-const MAX_PIXELS: u64 = 600_000_000;
+const MAX_PIXELS: u64 = 400_000_000;
 
 impl Job {
     pub fn new(src: &str, opt: Options) -> R<Job> {
@@ -47,6 +49,15 @@ impl Job {
         for b in &opt.trace {
             if !scene.bones.iter().any(|x| x.name == *b) {
                 return Err(format!("trace: there is no bone \"{b}\""));
+            }
+        }
+        // Before anything is drawn or written.
+        for f in &opt.out {
+            let low = f.to_lowercase();
+            if !low.ends_with(['/', '\\']) && ![".png", ".gif", ".apng"].iter().any(|e| low.ends_with(e)) {
+                return Err(format!(
+                    "{f}: unknown kind of file, use .png, .sheet.png, .spritesheet.png, .gif, .apng or a folder/"
+                ));
             }
         }
         let s = opt.scale.unwrap_or(1.0);
@@ -100,26 +111,27 @@ impl Job {
     }
 
     /// Several moments of the clip next to each other, each with its time.
-    pub fn sheet(&self, cell: f64) -> Pixmap {
+    pub fn sheet(&self, cell: f64) -> R<Pixmap> {
         let clip = self.clip();
         let m = rig::solve(&self.scene, clip);
         let n = clip.frames().min(self.opt.moments.unwrap_or(8).clamp(1, 60));
         let last = if clip.looped { clip.frames() } else { clip.frames() - 1 };
         let which: Vec<usize> = (0..n).map(|i| i * last / if clip.looped { n } else { (n - 1).max(1) }).collect();
         let scale = cell / self.scene.width.max(self.scene.height);
+        self.guard(n, scale)?;
         let pics = self.frames(clip, &m, &which, scale);
         let (w, h) = (pics[0].width(), pics[0].height());
         let cols = n.min(if n > 16 { 8 } else { 4 }) as u32;
         let rows = (n as u32).div_ceil(cols);
         let gap = 6;
-        let mut out = Pixmap::new(cols * (w + gap) + gap, rows * (h + gap) + gap).unwrap();
+        let mut out = Pixmap::new(cols * (w + gap) + gap, rows * (h + gap) + gap).ok_or("the sheet is too large")?;
         out.fill(tiny_skia::Color::from_rgba8(70, 70, 76, 255));
         for (i, p) in pics.iter().enumerate() {
             let (x, y) = (gap + i as u32 % cols * (w + gap), gap + i as u32 / cols * (h + gap));
             stamp(&mut out, p, x, y);
             label(&mut out, &format!("{:.2}s", clip.time(which[i])), x + 5, y + 5);
         }
-        out
+        Ok(out)
     }
 
     fn all(&self, clip: &Clip) -> R<Vec<Pixmap>> {
@@ -127,6 +139,18 @@ impl Job {
         self.guard(clip.frames(), scale)?;
         let m = rig::solve(&self.scene, clip);
         Ok(self.frames(clip, &m, &(0..clip.frames()).collect::<Vec<_>>(), scale))
+    }
+
+    /// The last check before writing: links must not lead out of the root folder.
+    fn allowed(&self, p: &Path) -> R<()> {
+        let Some(root) = &self.opt.root else { return Ok(()) };
+        let link = p.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        let dir = p.parent().and_then(|d| d.canonicalize().ok());
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        if link || !dir.is_some_and(|d| d.starts_with(root)) {
+            return Err(format!("{}: leads out of the root folder", p.display()));
+        }
+        Ok(())
     }
 
     /// Writes every requested file.
@@ -139,7 +163,10 @@ impl Job {
             if let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
             }
-            let write = |p: &str, data: Vec<u8>| std::fs::write(p, data).map_err(|e| format!("{p}: {e}"));
+            let write = |p: &str, data: Vec<u8>| {
+                self.allowed(Path::new(p))?;
+                std::fs::write(p, data).map_err(|e| format!("{p}: {e}"))
+            };
             let png = |p: &Pixmap| p.encode_png().map_err(|e| e.to_string());
             let low = path.to_lowercase();
             if to_dir {
@@ -162,17 +189,13 @@ impl Job {
                 done.push(side);
                 continue;
             } else if low.ends_with(".sheet.png") {
-                write(path, png(&self.sheet(480.0 * self.opt.scale.unwrap_or(1.0)))?)?;
+                write(path, png(&self.sheet(480.0 * self.opt.scale.unwrap_or(1.0))?)?)?;
             } else if low.ends_with(".gif") {
                 write(path, gif(self.clip(), self.all(self.clip())?, self.opt.jobs)?)?;
             } else if low.ends_with(".apng") {
                 write(path, apng(self.clip(), self.all(self.clip())?)?)?;
-            } else if low.ends_with(".png") {
-                write(path, png(&self.still(self.opt.scale.unwrap_or(1.0)))?)?;
             } else {
-                return Err(format!(
-                    "{path}: unknown kind of file, use .png, .sheet.png, .spritesheet.png, .gif, .apng or a folder/"
-                ));
+                write(path, png(&self.still(self.opt.scale.unwrap_or(1.0)))?)?;
             }
             done.push(path.clone());
         }
@@ -227,7 +250,8 @@ impl Job {
         let mut warn = self.scene.warnings.clone();
         let small = (200.0 / self.scene.width.max(self.scene.height)).min(1.0);
         let mut clips = vec![];
-        for (k, c) in self.scene.clips.iter().enumerate() {
+        let mut seen = vec![false; self.scene.draws.len()];
+        for c in &self.scene.clips {
             let n = c.frames();
             let mut info =
                 json!({ "name": c.name, "seconds": c.duration, "fps": c.fps, "frames": n, "loop": c.looped });
@@ -242,14 +266,26 @@ impl Job {
                     c.name, m.ik_miss
                 ));
             }
-            if k == 0 {
-                self.check_parts(c, &m, small, &mut warn);
+            for i in 0..seen.len() {
+                if !seen[i] {
+                    let d = &self.scene.draws[i];
+                    let moments = (0..n).step_by(n.div_ceil(12));
+                    seen[i] =
+                        moments.into_iter().any(|f| painted(&self.frame(c, &m, f, small).render_part(d)).is_some());
+                }
             }
             if n > 1 {
-                let step = n.div_ceil(120);
-                let which: Vec<usize> = (0..n).step_by(step).collect();
-                let pics = parallel(which.len(), self.opt.jobs, |i| self.frame(c, &m, which[i], small).render());
-                let moves: Vec<f64> = pics.windows(2).map(|w| difference(&w[0], &w[1])).collect();
+                // Always two neighbouring frames, also when a long clip is only sampled.
+                let which: Vec<usize> = (0..n - 1).step_by(n.div_ceil(120)).collect();
+                let small_frame = |i: usize| self.frame(c, &m, i, small).render();
+                let moves: Vec<f64> = if n <= 120 {
+                    let pics = parallel(n, self.opt.jobs, small_frame);
+                    pics.windows(2).map(|w| difference(&w[0], &w[1])).collect()
+                } else {
+                    parallel(which.len(), self.opt.jobs, |i| {
+                        difference(&small_frame(which[i]), &small_frame(which[i] + 1))
+                    })
+                };
                 let top = moves.iter().copied().fold(0.0, f64::max);
                 info["motion"] = json!((moves.iter().sum::<f64>() / moves.len().max(1) as f64 * 100.0).round() / 100.0);
                 if top < 0.02 {
@@ -260,8 +296,7 @@ impl Job {
                 let usual = sorted[sorted.len() / 2].max(0.05);
                 if c.looped {
                     // The step from the last frame back to the first must look like any other step.
-                    let end = self.frame(c, &m, n, small).render();
-                    let seam = difference(&end, &pics[0]);
+                    let seam = difference(&small_frame(n), &small_frame(0));
                     info["loop_seam"] = json!((seam * 100.0).round() / 100.0);
                     if seam > usual * 1.5 {
                         warn.push(format!(
@@ -275,10 +310,17 @@ impl Job {
                     && top > usual * 12.0
                     && top > 1.0
                 {
-                    warn.push(format!("clip \"{}\": sudden jump at {:.2} s", c.name, c.time(which[i + 1])));
+                    warn.push(format!("clip \"{}\": sudden jump at {:.2} s", c.name, c.time(which[i] + 1)));
                 }
             }
             clips.push(info);
+        }
+        for (d, _) in self.scene.draws.iter().zip(&seen).filter(|(_, s)| !**s && !self.opt.quick) {
+            let place = match crate::render::rest_bounds(&d.shape) {
+                Some(b) => format!("It lies at x {:.0} to {:.0}, y {:.0} to {:.0}", b.x0, b.x1, b.y0, b.y1),
+                None => "It is empty".into(),
+            };
+            warn.push(format!("\"{}\" is never visible. {place}. Does it have a fill, stroke or brush?", d.name));
         }
         let c = self.clip();
         if self.opt.time > c.duration {
@@ -313,23 +355,6 @@ impl Job {
         });
         Json::Object(rows.collect())
     }
-
-    fn check_parts(&self, c: &Clip, m: &rig::Motion, small: f64, warn: &mut Vec<String>) {
-        let mid = c.frames() / 2;
-        let seen = parallel(self.scene.draws.len(), self.opt.jobs, |i| {
-            let d = &self.scene.draws[i];
-            [0, mid].iter().any(|f| painted(&self.frame(c, m, *f, small).render_part(d)).is_some())
-        });
-        for (d, seen) in self.scene.draws.iter().zip(seen) {
-            if !seen {
-                let place = match crate::render::rest_bounds(&d.shape) {
-                    Some(b) => format!("It lies at x {:.0} to {:.0}, y {:.0} to {:.0}", b.x0, b.x1, b.y0, b.y1),
-                    None => "It is empty".into(),
-                };
-                warn.push(format!("\"{}\" is not visible. {place}. Does it have a fill, stroke or brush?", d.name));
-            }
-        }
-    }
 }
 
 /// Runs `f` for every index on a few threads and keeps the order.
@@ -351,7 +376,8 @@ fn parallel<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Ve
                 mine.push((i, f(i)));
             }
         };
-        let threads: Vec<_> = (0..jobs).map(|_| s.spawn(work)).collect();
+        let start = |_| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).expect("no thread left");
+        let threads: Vec<_> = (0..jobs).map(start).collect();
         threads.into_iter().flat_map(|t| t.join().expect("a drawing thread stopped")).collect()
     });
     all.sort_by_key(|x| x.0);
@@ -413,14 +439,17 @@ fn gif(clip: &Clip, pics: Vec<Pixmap>, jobs: usize) -> R<Vec<u8>> {
     };
     let e = |e: gif::EncodingError| e.to_string();
     // GIF counts in hundredths of a second, so the rounding is spread over the frames.
-    let at = |i: usize| (i as f64 * 100.0 / clip.fps.max(1.0)).round() as u16;
-    let frames = parallel(pics.len(), jobs, |i| {
-        let mut data = pics[i].clone().take_demultiplied();
+    // Viewers slow down anything above 50 frames per second, so faster clips leave frames out.
+    let skip = (clip.fps / 50.0).ceil().max(1.0) as usize;
+    let count = pics.len().div_ceil(skip);
+    let at = |i: usize| ((i * skip).min(pics.len()) as f64 * 100.0 / clip.fps.max(1.0)).round() as u32;
+    let frames = parallel(count, jobs, |i| {
+        let mut data = pics[i * skip].clone().take_demultiplied();
         for p in data.as_chunks_mut::<4>().0 {
             p[3] = if p[3] < 128 { 0 } else { 255 };
         }
         let mut f = gif::Frame::from_rgba_speed(gw, gh, &mut data, 10);
-        f.delay = at(i + 1) - at(i);
+        f.delay = (at(i + 1) - at(i)) as u16;
         f.dispose = gif::DisposalMethod::Background;
         f
     });
@@ -443,7 +472,7 @@ fn apng(clip: &Clip, pics: Vec<Pixmap>) -> R<Vec<u8>> {
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.set_animated(pics.len() as u32, if clip.looped { 0 } else { 1 }).map_err(e)?;
-    enc.set_frame_delay((1000.0 / clip.fps.max(1.0)).round() as u16, 1000).map_err(e)?;
+    enc.set_frame_delay(100, (clip.fps.max(1.0) * 100.0).round() as u16).map_err(e)?;
     let mut w = enc.write_header().map_err(e)?;
     for p in pics {
         w.write_image_data(&p.take_demultiplied()).map_err(e)?;

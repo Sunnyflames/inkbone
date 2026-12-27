@@ -65,6 +65,9 @@ fn mistakes_say_where_and_what() {
         ("def f(x) = f(x)\nf(1)", "calls itself too often"),
         ("x = 1 / 0", "division by zero"),
         ("circle(1, 2, 3)", "draws nothing"),
+        ("circle(1, 2, 3) | blur(3) | fill(\"#f00\")", "must come before blur"),
+        ("circle(1, 2, 3) | blend(\"add\") | opacity(1)", "put blend(...) after"),
+        ("circle(1, 2, 3e9)", "far too large"),
         ("def f(x) = nofn(x)", "unknown function `nofn`"),
         ("x = 1 if true else crcle(1, 2, 3)", "did you mean `circle`?"),
         ("canvas(99999, 1)", "between 1 and 8192"),
@@ -204,9 +207,9 @@ fn ik_bends_as_drawn_and_feet_do_not_slide() {
     let r = j.report();
     let tips = r["tips"]["shin_near"].as_array().unwrap();
     let x = |i: usize| tips[i][0].as_f64().unwrap();
-    for i in 1..14 {
+    for (i, tip) in tips.iter().enumerate().take(14).skip(1) {
         assert!((x(i - 1) - x(i) - 68.0 / 14.4).abs() < 0.3, "frame {i}: {} to {}", x(i - 1), x(i));
-        assert_eq!(tips[i][1], 400.0);
+        assert_eq!(tip[1], 400.0);
     }
     // The knee stays in front of the line from hip to ankle.
     let m = rig::solve(&j.scene, &j.scene.clips[0]);
@@ -228,4 +231,51 @@ fn a_stencil_needs_no_paint_but_forgotten_paint_is_reported() {
     assert!(rgba(&p, 5, 5)[3] == 255 && rgba(&p, 30, 5)[3] == 0);
     let w = warnings("canvas(40, 40)\ngroup(rect(0, 0, 40, 40) | fill(\"#f00\"), circle(9, 9, 5)) | draw(\"g\")");
     assert!(w.contains("contains 1 shape without fill"), "{w}");
+}
+
+#[test]
+fn a_shrinking_or_mirrored_limb_still_reaches() {
+    let part = "circle(1, 1, 1) | fill(\"#fff\") | draw()\n";
+    let s = eval::run(&format!(
+        "bone(\"a\", (50, 90), (50, 50))\nbone(\"b\", (50, 50), (50, 10), parent=\"a\")\n{part}clip(\"c\", 1)\n\
+         pose(\"b\", scale_x=keys([(0, 1), (0.5, 0), (1, 1)]))\nik([\"a\", \"b\"], (60, 20))"
+    ))
+    .unwrap();
+    assert!(rig::solve(&s, &s.clips[0]).frames.iter().flatten().all(|m| m.is_finite()));
+    let s = eval::run(&format!(
+        "bone(\"r\", (100, 180), (100, 100))\nbone(\"u\", (120, 60), (150, 80), parent=\"r\")\n\
+         bone(\"f\", (150, 80), (170, 50), parent=\"u\")\n{part}clip(\"c\", 1)\npose(\"r\", scale_y=-1)\nik([\"u\", \"f\"], (50, 40))"
+    ))
+    .unwrap();
+    assert!(rig::solve(&s, &s.clips[0]).ik_miss < 0.01);
+}
+
+#[test]
+fn clips_fill_their_time_exactly() {
+    for (seconds, fps) in [(0.5, 3), (1.0, 24), (1.3, 7), (2.0, 60), (0.7, 120)] {
+        let s = eval::run(&format!("circle(1, 1, 1) | fill(\"#fff\") | draw()\nclip(\"c\", {seconds}, fps={fps})"))
+            .unwrap();
+        let c = &s.clips[0];
+        assert!((c.time(c.frames()) - seconds).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn motion_does_not_depend_on_the_length() {
+    let motion = |s: f64| {
+        let src = format!(
+            "canvas(100, 100)\ncircle(50, 50, 20) | fill(\"#f00\") | move(sine(-20, 20, cycles={s}), 0) | draw()\nclip(\"c\", {s})"
+        );
+        Job::new(&src, Options::default()).unwrap().report()["clips"][0]["motion"].as_f64().unwrap()
+    };
+    let (short, long) = (motion(2.0), motion(20.0));
+    assert!((short / long - 1.0).abs() < 0.15, "{short} {long}");
+}
+
+#[test]
+fn names_from_the_spec_work() {
+    still(
+        "canvas(20, 20)\nx = range(n=3)\nrect(0, 0, 9, 9) | fill(linear(angle=90, colors=[\"#000\", fade(\"#fff\", alpha=0.5)]))\n\
+         | inside(other=circle(3, 3, 3) | fill(radial(colors=[\"#000\", \"#fff\"]))) | clip_to(other=circle(5, 5, 5)) | opacity(v=0.5) | draw()",
+    );
 }

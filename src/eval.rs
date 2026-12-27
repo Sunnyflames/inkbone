@@ -62,6 +62,7 @@ pub struct Interp {
     base: usize,
     defs: HashMap<String, Arc<Def>>,
     depth: usize,
+    level: usize,
     steps: usize,
     items: usize,
 }
@@ -87,6 +88,7 @@ pub fn run(src: &str) -> Result<Scene, String> {
         base: 0,
         defs: HashMap::new(),
         depth: 0,
+        level: 0,
         steps: 0,
         items: 0,
     };
@@ -156,6 +158,13 @@ impl Interp {
     }
 
     fn eval(&mut self, e: &Expr) -> Res<Value> {
+        self.level += 1;
+        let r = if self.level > 2000 { err(e.line, "the script is nested too deeply") } else { self.value(e) };
+        self.level -= 1;
+        r
+    }
+
+    fn value(&mut self, e: &Expr) -> Res<Value> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
             return err(e.line, "the script takes too many steps");
@@ -235,7 +244,11 @@ impl Interp {
             }
             Kind::Bin(op, a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                arith(op, a, b, line)?
+                let v = arith(op, a, b, line)?;
+                if let Value::List(l) = &v {
+                    self.count(l.len(), line)?;
+                }
+                v
             }
             Kind::Call(name, args) => self.call(name, args, line)?,
         })
@@ -459,7 +472,9 @@ fn equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Color(x), Value::Color(y)) => x == y,
-        (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal(p, q)),
+        (Value::List(x), Value::List(y)) => {
+            Arc::ptr_eq(x, y) || x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal(p, q))
+        }
         (Value::None, Value::None) => true,
         _ => false,
     }

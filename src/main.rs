@@ -12,8 +12,10 @@ mod scene;
 mod tests;
 
 use job::{Job, Options};
-use std::io::Read;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::{Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const SPEC: &str = include_str!("../SPEC.md");
 
@@ -50,7 +52,51 @@ OPTIONS
 EXIT CODES  0 fine, 1 mistake in the script, 2 wrong use, 3 file error
 ";
 
+/// Counts the memory in use. A runaway script ends with a clear message instead of slowing down the whole computer.
+struct Capped;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+const MEMORY_LIMIT: usize = 3 << 30;
+
+fn reserve(size: usize) {
+    if IN_USE.fetch_add(size, Ordering::Relaxed) + size > MEMORY_LIMIT {
+        // Nothing may be allocated here.
+        let _ = std::io::stderr().write_all(b"error: the script needs more than 3 GB of memory\n");
+        std::process::abort();
+    }
+}
+
+// SAFETY: every call goes to the system allocator unchanged.
+unsafe impl GlobalAlloc for Capped {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        reserve(l.size());
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        reserve(l.size());
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        reserve(size);
+        IN_USE.fetch_sub(l.size(), Ordering::Relaxed);
+        unsafe { System.realloc(p, l, size) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        IN_USE.fetch_sub(l.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static MEMORY: Capped = Capped;
+
 fn main() -> ExitCode {
+    // Scripts may be nested, so there is far more room than the usual few megabytes.
+    let work = std::thread::Builder::new().stack_size(256 << 20).spawn(start).expect("no thread left");
+    work.join().unwrap_or(ExitCode::from(101))
+}
+
+fn start() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
@@ -60,6 +106,8 @@ fn main() -> ExitCode {
             print!("{SPEC}");
             ExitCode::SUCCESS
         }
+        // Started by the MCP server for every script.
+        Some("worker") if rest.len() == 1 => mcp::worker(rest[0].as_ref()),
         Some("mcp") => match rest {
             [] => mcp::serve(".".into()),
             [flag, root] if flag == "--root" => mcp::serve(root.into()),
