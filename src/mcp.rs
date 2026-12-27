@@ -78,12 +78,14 @@ fn tools() -> Json {
 
 /// Only paths below the root folder are allowed.
 fn inside(root: &Path, p: &str) -> Result<PathBuf, String> {
+    // The same rules on every system.
+    let p = &p.replace('\\', "/");
     let path = Path::new(p);
     if p.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
         return Err(format!("{p}: only paths inside the root folder are allowed"));
     }
     // Names that mean something else on Windows: streams, devices, and endings that Windows drops.
-    for part in p.split(['/', '\\']) {
+    for part in p.split('/') {
         let stem = part.split('.').next().unwrap_or_default().trim_end().to_uppercase();
         let port = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"));
         let device = port || ["CON", "PRN", "AUX", "NUL"].contains(&&*stem);
