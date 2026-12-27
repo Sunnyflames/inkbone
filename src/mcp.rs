@@ -33,6 +33,10 @@ pub fn text(report: &Json, files: &[String]) -> String {
         }
         s.push('\n');
     }
+    for (bone, tips) in report["tips"].as_object().into_iter().flatten() {
+        let tips: Vec<String> = tips.as_array().into_iter().flatten().map(|p| format!("{},{}", p[0], p[1])).collect();
+        let _ = writeln!(s, "tip of {bone} per frame (x,y): {}", tips.join(" "));
+    }
     for w in list("warnings") {
         let _ = writeln!(s, "warning: {}", w.as_str().unwrap_or_default());
     }
@@ -62,6 +66,8 @@ fn tools() -> Json {
                     "time": { "type": "number", "description": "Moment of a still in seconds" },
                     "clip": { "type": "string" },
                     "scale": { "type": "number", "description": "Size factor of the files" },
+                    "moments": { "type": "integer", "description": "Pictures on a sheet, default 8, up to 60" },
+                    "trace": { "type": "array", "items": { "type": "string" }, "description": "Bones whose tip positions are listed for every frame, to check for sliding feet" },
                     "bones": { "type": "boolean", "description": "Draw the skeleton on top" }
                 }
             }
@@ -104,6 +110,8 @@ fn eval(root: &Path, a: &Json) -> Result<Vec<Json>, String> {
         time: a["time"].as_f64().unwrap_or(0.0),
         scale: a["scale"].as_f64(),
         clip: a["clip"].as_str().map(str::to_string),
+        moments: a["moments"].as_u64().map(|n| n as usize),
+        trace: a["trace"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(str::to_string)).collect(),
         bones: a["bones"].as_bool().unwrap_or(false),
         ..Default::default()
     };

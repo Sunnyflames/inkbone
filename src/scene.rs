@@ -74,8 +74,21 @@ pub enum Ease {
 #[derive(Debug)]
 pub enum Track {
     Keys(Vec<(f64, Vec<f64>)>, Ease),
-    Sine { lo: f64, hi: f64, cycles: f64, phase: f64 },
-    Noise { lo: f64, hi: f64, cycles: f64, seed: f64 },
+    Sine {
+        lo: f64,
+        hi: f64,
+        cycles: f64,
+        phase: f64,
+    },
+    Noise {
+        lo: f64,
+        hi: f64,
+        cycles: f64,
+        seed: f64,
+    },
+    Const(Vec<f64>),
+    /// Two animated values added, subtracted, multiplied or divided.
+    Calc(char, Arc<Track>, Arc<Track>),
 }
 
 /// Smooth noise from -1 to 1 that repeats after `dur`.
@@ -101,11 +114,25 @@ impl Track {
     pub fn dims(&self) -> usize {
         match self {
             Track::Keys(k, _) => k[0].1.len(),
+            Track::Const(v) => v.len(),
+            Track::Calc(_, a, b) => a.dims().max(b.dims()),
             _ => 1,
         }
     }
     pub fn at(&self, t: f64, dur: f64, dim: usize) -> f64 {
         match self {
+            Track::Const(v) => v[dim.min(v.len() - 1)],
+            Track::Calc(op, a, b) => {
+                let (a, b) = (a.at(t, dur, dim), b.at(t, dur, dim));
+                match op {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    // An animated divisor may pass zero for a moment.
+                    _ if b == 0.0 => 0.0,
+                    _ => a / b,
+                }
+            }
             Track::Sine { lo, hi, cycles, phase } => {
                 let p = if dur > 0.0 { t / dur * cycles } else { 0.0 };
                 lo + (hi - lo) * (0.5 - 0.5 * ((p + phase) * TAU).cos())
@@ -270,6 +297,13 @@ pub struct Ik {
     pub bend: f64,
 }
 
+/// Holds a bone at an angle to the page, whatever its parents do.
+#[derive(Clone, Debug)]
+pub struct Aim {
+    pub bone: usize,
+    pub rot: Val,
+}
+
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub bones: Vec<usize>,
@@ -290,6 +324,7 @@ pub struct Clip {
     pub looped: bool,
     pub poses: Vec<Pose>,
     pub iks: Vec<Ik>,
+    pub aims: Vec<Aim>,
     pub chains: Vec<Chain>,
 }
 

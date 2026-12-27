@@ -23,7 +23,15 @@ enum Map<'a> {
     Skin(&'a Bind),
 }
 
+/// The first entry moves the page to the layer, the second one scales it, the rest comes from the script.
 type Maps<'a> = Vec<Map<'a>>;
+
+/// A picture that covers only a part of the page.
+struct Layer {
+    p: Pixmap,
+    x: i32,
+    y: i32,
+}
 
 impl Blend {
     fn skia(self) -> BlendMode {
@@ -45,28 +53,102 @@ pub fn pixel_size(scene: &Scene, scale: f64) -> (u32, u32) {
 
 impl<'a> Frame<'a> {
     pub fn render(&self) -> Pixmap {
-        let mut out = self.blank();
+        let mut out = self.page();
+        let maps = self.page_maps();
         if let Some(p) = &self.scene.background {
             let page = Rect::new(0.0, 0.0, self.scene.width, self.scene.height);
-            let maps = vec![Map::Fixed(Affine::scale(self.scale))];
-            self.fill(&mut out, &page.to_path(0.1), page, p, &maps);
+            let g = Geo { path: page.to_path(0.1), fill: Some(p.clone()), stroke: None, brush: None };
+            self.geo(&g, &maps, 1.0, &mut out);
         }
         for d in &self.scene.draws {
-            self.draw(&d.shape, &vec![Map::Fixed(Affine::scale(self.scale))], &mut out);
+            self.draw(&d.shape, &maps, &mut out);
         }
-        out
+        out.p
     }
 
     /// One drawn part alone on a transparent page.
     pub fn render_part(&self, part: &'a Draw) -> Pixmap {
-        let mut out = self.blank();
-        self.draw(&part.shape, &vec![Map::Fixed(Affine::scale(self.scale))], &mut out);
-        out
+        let mut out = self.page();
+        self.draw(&part.shape, &self.page_maps(), &mut out);
+        out.p
     }
 
-    fn blank(&self) -> Pixmap {
+    fn page_maps(&self) -> Maps<'a> {
+        vec![Map::Fixed(Affine::IDENTITY), Map::Fixed(Affine::scale(self.scale))]
+    }
+
+    fn page(&self) -> Layer {
         let (w, h) = pixel_size(self.scene, self.scale);
-        Pixmap::new(w, h).expect("canvas size is checked by the script")
+        Layer { p: Pixmap::new(w, h).expect("canvas size is checked by the script"), x: 0, y: 0 }
+    }
+
+    /// The pixels of the page a shape may touch, never too small.
+    fn reach(&self, shape: &'a Shape, maps: &Maps<'a>) -> Option<Rect> {
+        let with = |m: Map<'a>| {
+            let mut v = maps.clone();
+            v.push(m);
+            v
+        };
+        match shape {
+            Shape::Geo(g) => {
+                let b = self.bend(&g.path, maps).bounding_box();
+                let line = g.stroke.as_ref().map_or(0.0, |s| s.1).max(g.brush.as_ref().map_or(0.0, |b| b.1));
+                let r = line * self.local_scale(maps) * 0.75 + 2.0;
+                b.is_finite().then(|| b.inflate(r, r))
+            }
+            Shape::Strands(h) => {
+                let points = (0..=24).flat_map(|k| {
+                    let s = k as f64 / 24.0;
+                    let (a, b) = (spline(&h.inner, s), spline(&h.outer, s));
+                    [-0.1, 0.2, 0.5, 0.8, 1.1].map(|u| self.map(maps, a.lerp(b, u)))
+                });
+                let b = points.map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b))?;
+                let r = (h.wave.abs() * 7.0 + h.width + 24.0) * self.local_scale(maps) + 2.0;
+                b.is_finite().then(|| b.inflate(r, r))
+            }
+            Shape::Group(v) => v.iter().filter_map(|s| self.reach(s, maps)).reduce(|a, b| a.union(b)),
+            Shape::Fx(c, fx) => {
+                let far = |r: f64| (r * self.scale).max(0.0) * 2.6 + 3.0;
+                Some(match fx {
+                    Fx::Move(..) | Fx::Rotate(..) | Fx::Scale(..) => {
+                        return self.reach(c, &with(Map::Fixed(self.place(fx)?)));
+                    }
+                    Fx::Bind(b) => return self.reach(c, &bound(maps, b)),
+                    Fx::Blur(r) | Fx::Glow(r, ..) => {
+                        let r = far(self.val(r));
+                        self.reach(c, maps)?.inflate(r, r)
+                    }
+                    Fx::Shadow(x, y, r, _) => {
+                        let b = self.reach(c, maps)?;
+                        b.union(b.inflate(far(*r), far(*r)) + Vec2::new(*x, *y) * self.scale)
+                    }
+                    _ => return self.reach(c, maps),
+                })
+            }
+        }
+    }
+
+    /// An empty layer for everything this shape paints. None if that lies outside the page.
+    fn blank(&self, shape: &'a Shape, maps: &Maps<'a>, pad: f64) -> Option<Layer> {
+        let mut m = maps.clone();
+        m[0] = Map::Fixed(Affine::IDENTITY);
+        let (w, h) = pixel_size(self.scene, self.scale);
+        let r = self.reach(shape, &m)?.inflate(pad, pad).intersect(Rect::new(0.0, 0.0, w as f64, h as f64)).expand();
+        if r.width() < 1.0 || r.height() < 1.0 {
+            return None;
+        }
+        Some(Layer { p: Pixmap::new(r.width() as u32, r.height() as u32)?, x: r.x0 as i32, y: r.y0 as i32 })
+    }
+
+    /// The transform of `move`, `rot` or `scale` at this moment.
+    fn place(&self, fx: &Fx) -> Option<Affine> {
+        let around = |c: Point, m: Affine| Affine::translate(c.to_vec2()) * m * Affine::translate(-c.to_vec2());
+        match fx {
+            Fx::Move(x, y) => Some(Affine::translate((self.val(x), self.val(y)))),
+            Fx::Rotate(a, c) => Some(around(*c, Affine::rotate(self.val(a).to_radians()))),
+            Fx::Scale(x, y, c) => Some(around(*c, Affine::scale_non_uniform(self.val(x), self.val(y)))),
+            _ => None,
+        }
     }
 
     fn val(&self, v: &Val) -> f64 {
@@ -183,20 +265,13 @@ impl<'a> Frame<'a> {
         Some(tiny_skia::Paint { shader: self.shader(p, bounds, maps, alpha)?, anti_alias: true, ..Default::default() })
     }
 
-    /// Fills a path that is already in its final place.
-    fn fill(&self, out: &mut Pixmap, rest: &BezPath, bounds: Rect, p: &Paint, maps: &Maps) {
-        if let (Some(path), Some(paint)) = (skia_path(&self.bend(rest, maps)), self.paint(p, bounds, maps, 1.0)) {
-            out.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        }
-    }
-
-    fn geo(&self, g: &Geo, maps: &Maps, alpha: f64, out: &mut Pixmap) {
+    fn geo(&self, g: &Geo, maps: &Maps, alpha: f64, out: &mut Layer) {
         let bent = self.bend(&g.path, maps);
         let bounds = g.path.bounding_box();
         let size = self.local_scale(maps);
         let Some(path) = skia_path(&bent) else { return };
         if let Some(p) = g.fill.as_ref().and_then(|p| self.paint(p, bounds, maps, alpha)) {
-            out.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+            out.p.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
         }
         if let Some((p, w)) = &g.stroke
             && let Some(p) = self.paint(p, bounds, maps, alpha)
@@ -207,7 +282,7 @@ impl<'a> Frame<'a> {
                 line_join: LineJoin::Round,
                 ..Default::default()
             };
-            out.stroke_path(&path, &p, &s, Transform::identity(), None);
+            out.p.stroke_path(&path, &p, &s, Transform::identity(), None);
         }
         if let Some((p, w, start, end)) = &g.brush
             && let Some(p) = self.paint(p, bounds, maps, alpha)
@@ -222,7 +297,7 @@ impl<'a> Frame<'a> {
                     w * size * a.min(b)
                 };
                 if let Some(r) = ribbon(&line, width) {
-                    out.fill_path(&r, &p, FillRule::Winding, Transform::identity(), None);
+                    out.p.fill_path(&r, &p, FillRule::Winding, Transform::identity(), None);
                 }
             }
         }
@@ -239,7 +314,7 @@ impl<'a> Frame<'a> {
             .product()
     }
 
-    fn draw(&self, shape: &'a Shape, maps: &Maps<'a>, out: &mut Pixmap) {
+    fn draw(&self, shape: &'a Shape, maps: &Maps<'a>, out: &mut Layer) {
         match shape {
             Shape::Geo(g) => self.geo(g, maps, 1.0, out),
             Shape::Strands(s) => self.strands(s, maps, out),
@@ -248,110 +323,89 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn layer(&self, shape: &'a Shape, maps: &Maps<'a>) -> Pixmap {
-        let mut l = self.blank();
-        self.draw(shape, maps, &mut l);
-        l
+    /// The shape on a layer of its own, with `pad` pixels of room around it.
+    fn layer(&self, shape: &'a Shape, maps: &Maps<'a>, pad: f64) -> Option<Layer> {
+        let mut l = self.blank(shape, maps, pad)?;
+        self.draw_onto(shape, maps, &mut l);
+        Some(l)
     }
 
-    fn effect(&self, child: &'a Shape, fx: &'a Fx, maps: &Maps<'a>, out: &mut Pixmap) {
-        let with = |m: Map<'a>| {
+    fn draw_onto(&self, shape: &'a Shape, maps: &Maps<'a>, l: &mut Layer) {
+        let mut m = maps.clone();
+        m[0] = Map::Fixed(Affine::translate((-l.x as f64, -l.y as f64)));
+        self.draw(shape, &m, l);
+    }
+
+    fn effect(&self, child: &'a Shape, fx: &'a Fx, maps: &Maps<'a>, out: &mut Layer) {
+        if let Some(m) = self.place(fx) {
             let mut v = maps.clone();
-            v.push(m);
-            v
+            v.push(Map::Fixed(m));
+            return self.draw(child, &v, out);
+        }
+        if let Fx::Bind(b) = fx {
+            return self.draw(child, &bound(maps, b), out);
+        }
+        if let (Fx::Opacity(v), Shape::Geo(g)) = (fx, child)
+            && g.fill.is_some() as u8 + g.stroke.is_some() as u8 + g.brush.is_some() as u8 == 1
+        {
+            // A single painted outline needs no layer of its own.
+            return self.geo(g, maps, self.val(v).clamp(0.0, 1.0), out);
+        }
+        let px = |v: f64| (v * self.scale).max(0.0);
+        let pad = match fx {
+            Fx::Blur(r) | Fx::Glow(r, ..) => px(self.val(r)) * 2.6 + 3.0,
+            Fx::Shadow(_, _, r, _) => px(*r) * 2.6 + 3.0,
+            _ => 0.0,
         };
-        let around =
-            |c: Point, m: Affine| Map::Fixed(Affine::translate(c.to_vec2()) * m * Affine::translate(-c.to_vec2()));
-        let px = |v: f64| v * self.scale;
+        let Some(mut l) = self.layer(child, maps, pad) else { return };
         match fx {
-            Fx::Move(x, y) => self.draw(child, &with(Map::Fixed(Affine::translate((self.val(x), self.val(y))))), out),
-            Fx::Rotate(a, c) => self.draw(child, &with(around(*c, Affine::rotate(self.val(a).to_radians()))), out),
-            Fx::Scale(x, y, c) => {
-                self.draw(child, &with(around(*c, Affine::scale_non_uniform(self.val(x), self.val(y)))), out)
-            }
-            Fx::Bind(b) => {
-                // The binding closest to the shape wins.
-                let mut v: Maps = maps.iter().filter(|m| matches!(m, Map::Fixed(_))).cloned().collect();
-                v.push(Map::Skin(b));
-                self.draw(child, &v, out)
-            }
-            Fx::Opacity(v) => {
-                let a = self.val(v).clamp(0.0, 1.0);
-                match child {
-                    _ if a <= 0.0 => {}
-                    // A single painted outline needs no layer of its own.
-                    Shape::Geo(g)
-                        if g.fill.is_some() as u8 + g.stroke.is_some() as u8 + g.brush.is_some() as u8 == 1 =>
-                    {
-                        self.geo(g, maps, a, out)
-                    }
-                    _ => put(out, &self.layer(child, maps), a, Blend::Normal),
-                }
-            }
-            Fx::Blend(b) => put(out, &self.layer(child, maps), 1.0, *b),
-            Fx::Blur(r) => {
-                let mut l = self.layer(child, maps);
-                blur(&mut l, px(self.val(r)));
-                put(out, &l, 1.0, Blend::Normal);
-            }
+            Fx::Opacity(v) => return put(out, &l, self.val(v).clamp(0.0, 1.0), Blend::Normal),
+            Fx::Blend(b) => return put(out, &l, 1.0, *b),
+            Fx::Blur(r) => blur(&mut l.p, px(self.val(r))),
             Fx::Glow(r, color, strength) => {
-                let l = self.layer(child, maps);
-                let mut g = tinted(&l, *color);
-                blur(&mut g, px(self.val(r)));
-                let mut s = self.val(strength).max(0.0);
+                let mut g = Layer { p: tinted(&l.p, *color), ..l };
+                blur(&mut g.p, px(self.val(r)));
+                // More than 1 lays the light on several times.
+                let mut s = self.val(strength).clamp(0.0, 20.0);
                 while s > 0.0 {
                     put(out, &g, s.min(1.0), Blend::Screen);
                     s -= 1.0;
                 }
-                put(out, &l, 1.0, Blend::Normal);
             }
             Fx::Shadow(x, y, r, color) => {
-                let l = self.layer(child, maps);
-                let mut s = tinted(&l, *color);
-                blur(&mut s, px(*r));
-                let p = PixmapPaint::default();
-                out.draw_pixmap(
-                    px(*x).round() as i32,
-                    px(*y).round() as i32,
-                    s.as_ref(),
-                    &p,
-                    Transform::identity(),
-                    None,
-                );
-                put(out, &l, 1.0, Blend::Normal);
+                let mut s = Layer { p: tinted(&l.p, *color), ..l };
+                blur(&mut s.p, px(*r));
+                s.x += (x * self.scale).round() as i32;
+                s.y += (y * self.scale).round() as i32;
+                put(out, &s, 1.0, Blend::Normal);
             }
             Fx::Clip(by) => {
-                let mut l = self.layer(child, maps);
-                keep_inside(&mut l, &self.layer(by, maps));
-                put(out, &l, 1.0, Blend::Normal);
+                let mut mask = Layer { p: empty(&l.p), ..l };
+                self.draw_onto(by, maps, &mut mask);
+                keep_inside(&mut l.p, &mask.p);
             }
             Fx::Inside(over, blend) => {
-                let mut base = self.layer(child, maps);
-                let top = self.layer(over, maps);
-                cover(&mut base, top, *blend);
-                put(out, &base, 1.0, Blend::Normal);
+                let mut top = Layer { p: empty(&l.p), ..l };
+                self.draw_onto(over, maps, &mut top);
+                cover(&mut l.p, top.p, *blend);
             }
             Fx::Shade(p, blend) => {
-                let mut base = self.layer(child, maps);
-                let mut top = self.blank();
-                let box_ = rest_bounds(child).unwrap_or(Rect::ZERO);
-                if let Some(paint) = self.paint(p, box_, maps, 1.0) {
-                    let (w, h) = (top.width() as f32, top.height() as f32);
-                    let all = tiny_skia::Rect::from_xywh(0.0, 0.0, w, h).unwrap();
+                let mut top = empty(&l.p);
+                let mut m = maps.clone();
+                m[0] = Map::Fixed(Affine::translate((-l.x as f64, -l.y as f64)));
+                if let Some(paint) = self.paint(p, rest_bounds(child).unwrap_or(Rect::ZERO), &m, 1.0) {
+                    let all = tiny_skia::Rect::from_xywh(0.0, 0.0, top.width() as f32, top.height() as f32).unwrap();
                     top.fill_rect(all, &paint, Transform::identity(), None);
                 }
-                cover(&mut base, top, *blend);
-                put(out, &base, 1.0, Blend::Normal);
+                cover(&mut l.p, top, *blend);
             }
-            Fx::Grain(amount, size, seed) => {
-                let mut l = self.layer(child, maps);
-                grain(&mut l, *amount, (size * self.scale).max(1.0), *seed);
-                put(out, &l, 1.0, Blend::Normal);
-            }
+            Fx::Grain(amount, size, seed) => grain(&mut l, *amount, (size * self.scale).max(1.0), *seed),
+            Fx::Move(..) | Fx::Rotate(..) | Fx::Scale(..) | Fx::Bind(_) => {}
         }
+        put(out, &l, 1.0, Blend::Normal);
     }
 
-    fn strands(&self, h: &Strands, maps: &Maps, out: &mut Pixmap) {
+    fn strands(&self, h: &Strands, maps: &Maps, out: &mut Layer) {
         const STEPS: usize = 18;
         // Locks: uneven in width and length, each one gathers into a tip.
         let mut edges = vec![0.0];
@@ -393,7 +447,7 @@ impl<'a> Frame<'a> {
                     anti_alias: true,
                     ..Default::default()
                 };
-                out.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                out.p.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
 
@@ -429,7 +483,7 @@ impl<'a> Frame<'a> {
             };
             let alpha = if stray { 0.55 } else { 0.85 };
             let w = h.width * (0.5 + r(10.0)) * size;
-            hair(out, &line, |k| {
+            hair(&mut out.p, &line, |k| {
                 let c = ramp(&h.colors, tone(ats[k]));
                 (w * (1.0 - 0.75 * (k as f64 / STEPS as f64).powi(3)), c.0.map(|v| v * 255.0), alpha)
             });
@@ -629,13 +683,29 @@ pub fn painted(p: &Pixmap) -> Option<IntRect> {
         .flatten()
 }
 
-fn put(out: &mut Pixmap, layer: &Pixmap, opacity: f64, blend: Blend) {
-    let Some(r) = painted(layer) else { return };
-    let Some(cut) = layer.clone_rect(r) else {
-        return;
-    };
+fn put(out: &mut Layer, layer: &Layer, opacity: f64, blend: Blend) {
     let p = PixmapPaint { opacity: opacity as f32, blend_mode: blend.skia(), ..Default::default() };
-    out.draw_pixmap(r.x(), r.y(), cut.as_ref(), &p, Transform::identity(), None);
+    lay(&mut out.p, &layer.p, layer.x - out.x, layer.y - out.y, &p);
+}
+
+/// Lays the painted part of one picture on another.
+fn lay(out: &mut Pixmap, top: &Pixmap, x: i32, y: i32, p: &PixmapPaint) {
+    if let Some(r) = painted(top)
+        && let Some(cut) = top.clone_rect(r)
+    {
+        out.draw_pixmap(r.x() + x, r.y() + y, cut.as_ref(), p, Transform::identity(), None);
+    }
+}
+
+fn empty(like: &Pixmap) -> Pixmap {
+    Pixmap::new(like.width(), like.height()).unwrap()
+}
+
+/// The binding closest to the shape wins, so this one replaces those outside of it.
+fn bound<'a>(maps: &Maps<'a>, b: &'a Bind) -> Maps<'a> {
+    let mut v: Maps = maps.iter().filter(|m| matches!(m, Map::Fixed(_))).cloned().collect();
+    v.push(Map::Skin(b));
+    v
 }
 
 fn mul(a: u8, b: u8) -> u8 {
@@ -654,7 +724,7 @@ fn keep_inside(l: &mut Pixmap, mask: &Pixmap) {
 fn cover(base: &mut Pixmap, mut top: Pixmap, blend: Blend) {
     let alpha: Vec<u8> = base.pixels().iter().map(|p| p.alpha()).collect();
     keep_inside(&mut top, base);
-    put(base, &top, 1.0, blend);
+    lay(base, &top, 0, 0, &PixmapPaint { blend_mode: blend.skia(), ..Default::default() });
     for (p, a) in base.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         p[3] = a;
         for v in &mut p[..3] {
@@ -681,13 +751,14 @@ fn noise(x: u32, y: u32, seed: u32) -> f32 {
     ((h ^ (h >> 15)) & 0xffff) as f32 / 65535.0
 }
 
-fn grain(l: &mut Pixmap, amount: f64, size: f64, seed: f64) {
-    let w = l.width();
-    for (i, p) in l.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+fn grain(l: &mut Layer, amount: f64, size: f64, seed: f64) {
+    let w = l.p.width();
+    let (ox, oy) = (l.x as u32, l.y as u32);
+    for (i, p) in l.p.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if p[3] == 0 {
             continue;
         }
-        let (x, y) = (i as u32 % w, i as u32 / w);
+        let (x, y) = (i as u32 % w + ox, i as u32 / w + oy);
         let n = noise((x as f64 / size) as u32, (y as f64 / size) as u32, seed as u32);
         let k = 1.0 + (n - 0.5) * 2.0 * amount as f32;
         let a = p[3] as f32;

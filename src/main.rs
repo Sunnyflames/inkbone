@@ -40,6 +40,8 @@ OPTIONS
   --time SECONDS   moment for a single picture (default 0)
   --clip NAME      which clip (default: the first one)
   --scale N        size factor, 2 doubles the pixels
+  --moments N      pictures on a .sheet.png (default 8, up to 60)
+  --trace BONE     list where the tip of this bone is in every frame, can be repeated
   --bones          draw the skeleton on top
   --jobs N         threads (default: half of the processor)
   --quick          skip the checks that render the scene
@@ -92,6 +94,8 @@ fn run(args: &[String], write: bool) -> ExitCode {
             "--time" => value().and_then(number).map(|v| opt.time = v),
             "--scale" => value().and_then(number).map(|v| opt.scale = Some(v)),
             "--jobs" => value().and_then(number).map(|v| opt.jobs = v as usize),
+            "--moments" => value().and_then(number).map(|v| opt.moments = Some(v as usize)),
+            "--trace" => value().map(|v| opt.trace.push(v)),
             "--clip" => value().map(|v| opt.clip = Some(v)),
             "--bones" => {
                 opt.bones = true;

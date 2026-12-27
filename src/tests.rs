@@ -56,7 +56,7 @@ fn mistakes_say_where_and_what() {
         ("canvas(10, 10)\ncircl(1, 2, 3)", "line 2: unknown function `circl`, did you mean `circle`?"),
         ("circle(1, 2)", "circle: `r` is missing. Usage: circle(x, y, r)"),
         ("circle(1, 2, 3, q=4)", "circle has no `q`"),
-        ("circle(1, 2, \"a\")", "`r` must be a finite number, found text"),
+        ("circle(1, 2, \"a\")", "`r` must be a finite number, found the text"),
         ("x = [1, 2", "line 1: `[` is never closed"),
         ("x = 1 +", "expected a value, found the end of the line"),
         ("y = nope", "`nope` is not defined"),
@@ -65,6 +65,8 @@ fn mistakes_say_where_and_what() {
         ("def f(x) = f(x)\nf(1)", "calls itself too often"),
         ("x = 1 / 0", "division by zero"),
         ("circle(1, 2, 3)", "draws nothing"),
+        ("def f(x) = nofn(x)", "unknown function `nofn`"),
+        ("x = 1 if true else crcle(1, 2, 3)", "did you mean `circle`?"),
         ("canvas(99999, 1)", "between 1 and 8192"),
         ("def f(x) = circle(x, 1)\nf(1)", "in f(), called on line 2"),
         ("a = [0]\nb = [[[1 for i in range(9999)] for j in range(9999)]]", "too long"),
@@ -180,4 +182,50 @@ fn spec_lists_every_function() {
         let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
         assert!(crate::SPEC.split(word).any(|w| w == n), "SPEC.md does not mention `{n}`");
     }
+}
+
+#[test]
+fn animated_values_can_be_calculated_with() {
+    let s = eval::run(
+        "bone(\"a\", (0, 0), (10, 0))\nbone(\"b\", (10, 0), (20, 0), parent=\"a\")\ncircle(1, 1, 1) | fill(\"#fff\") | draw()\nclip(\"c\", 1)\n\
+         pose(\"a\", x=-sine(0, 10) * 2 + 5, rot=sine(0, 90))\npose(\"b\", y=((1, 2) + (3, 4))[1])\naim(\"b\", 30)",
+    )
+    .unwrap();
+    let m = rig::solve(&s, &s.clips[0]);
+    assert!((m.frames[12][0] * Point::ZERO).distance(Point::new(-15.0, 0.0)) < 1e-6);
+    let b = |i: usize| (m.frames[i][1] * Point::new(20.0, 0.0) - m.frames[i][1] * Point::new(10.0, 0.0)).atan2();
+    assert!((0..24).all(|i| (b(i).to_degrees() - 30.0).abs() < 1e-6));
+}
+
+#[test]
+fn ik_bends_as_drawn_and_feet_do_not_slide() {
+    let src = std::fs::read_to_string("examples/walk.ink").unwrap();
+    let j = Job::new(&src, Options { trace: vec!["shin_near".into()], quick: true, ..Default::default() }).unwrap();
+    let r = j.report();
+    let tips = r["tips"]["shin_near"].as_array().unwrap();
+    let x = |i: usize| tips[i][0].as_f64().unwrap();
+    for i in 1..14 {
+        assert!((x(i - 1) - x(i) - 68.0 / 14.4).abs() < 0.3, "frame {i}: {} to {}", x(i - 1), x(i));
+        assert_eq!(tips[i][1], 400.0);
+    }
+    // The knee stays in front of the line from hip to ankle.
+    let m = rig::solve(&j.scene, &j.scene.clips[0]);
+    let bone = |n: &str| j.scene.bones.iter().position(|b| b.name == n).unwrap();
+    let (thigh, shin) = (bone("thigh_near"), bone("shin_near"));
+    for f in &m.frames {
+        let (hip, knee, foot) = (
+            f[thigh] * j.scene.bones[thigh].head,
+            f[thigh] * j.scene.bones[thigh].tail,
+            f[shin] * j.scene.bones[shin].tail,
+        );
+        assert!((knee - hip).cross(foot - hip) > 0.0);
+    }
+}
+
+#[test]
+fn a_stencil_needs_no_paint_but_forgotten_paint_is_reported() {
+    let p = still("canvas(40, 40)\nrect(0, 0, 40, 40) | fill(\"#f00\") | clip_to(rect(0, 0, 20, 40)) | draw()");
+    assert!(rgba(&p, 5, 5)[3] == 255 && rgba(&p, 30, 5)[3] == 0);
+    let w = warnings("canvas(40, 40)\ngroup(rect(0, 0, 40, 40) | fill(\"#f00\"), circle(9, 9, 5)) | draw(\"g\")");
+    assert!(w.contains("contains 1 shape without fill"), "{w}");
 }

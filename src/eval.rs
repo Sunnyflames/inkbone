@@ -90,6 +90,9 @@ pub fn run(src: &str) -> Result<Scene, String> {
         steps: 0,
         items: 0,
     };
+    let mut own = vec![];
+    collect_defs(&program, &mut own);
+    program.iter().try_for_each(|s| known_calls(s, &own))?;
     for s in &program {
         it.stmt(s, true)?;
     }
@@ -104,14 +107,15 @@ impl Interp {
         self.scene.draws.sort_by(|a, b| a.z.total_cmp(&b.z));
         if self.scene.clips.is_empty() {
             let c = &self.shared;
-            if !(c.poses.is_empty() && c.iks.is_empty() && c.chains.is_empty()) {
-                self.scene.warnings.push("pose, ik or chain without a clip: add clip(\"idle\", 2)".into());
+            if !(c.poses.is_empty() && c.iks.is_empty() && c.aims.is_empty() && c.chains.is_empty()) {
+                self.scene.warnings.push("pose, ik, aim or chain without a clip: add clip(\"idle\", 2)".into());
             }
             self.scene.clips.push(Clip { name: "still".into(), ..Default::default() });
         }
         for c in &mut self.scene.clips {
             c.poses.splice(0..0, self.shared.poses.iter().cloned());
             c.iks.splice(0..0, self.shared.iks.iter().cloned());
+            c.aims.splice(0..0, self.shared.aims.iter().cloned());
             c.chains.splice(0..0, self.shared.chains.iter().cloned());
         }
         Ok(self.scene)
@@ -280,8 +284,7 @@ impl Interp {
         }
         let Some(d) = self.defs.get(name).cloned() else {
             if !builtins::exists(name) {
-                let known = self.defs.keys().map(|k| k.as_str()).chain(builtins::names());
-                return err(line, format!("unknown function `{name}`{}", builtins::hint(name, known)));
+                return err(line, unknown(name, self.defs.keys().map(|k| k.as_str())));
             }
             return builtins::call(self, name, pos, named, line);
         };
@@ -333,6 +336,70 @@ impl Interp {
     }
 }
 
+fn collect_defs<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+    for s in stmts {
+        if let Stmt::Def(d) = s {
+            out.push(&d.name);
+            if let Kind::Block(b) = &d.body.kind {
+                collect_defs(b, out);
+            }
+        }
+    }
+}
+
+/// Finds misspelled functions before the script runs, also in branches that are not taken.
+fn known_calls(s: &Stmt, own: &[&str]) -> Res<()> {
+    match s {
+        Stmt::Set(_, e) | Stmt::Expr(e) => known_in(e, own),
+        Stmt::Def(d) => {
+            d.params.iter().filter_map(|p| p.1.as_ref()).try_for_each(|e| known_in(e, own))?;
+            known_in(&d.body, own)
+        }
+    }
+}
+
+fn known_in(e: &Expr, own: &[&str]) -> Res<()> {
+    let go = |e: &Expr| known_in(e, own);
+    match &e.kind {
+        Kind::Num(_) | Kind::Str(_) | Kind::Bool(_) | Kind::Var(_) => Ok(()),
+        Kind::List(v) => v.iter().try_for_each(go),
+        Kind::Comp(b, fors) => {
+            for f in fors {
+                go(&f.list)?;
+                f.cond.as_ref().map_or(Ok(()), go)?;
+            }
+            go(b)
+        }
+        Kind::Call(n, args) => {
+            if !builtins::exists(n) && !own.contains(&n.as_str()) {
+                return err(e.line, unknown(n, own.iter().copied()));
+            }
+            args.iter().try_for_each(|a| go(&a.value))
+        }
+        Kind::Bin(_, a, b) | Kind::Index(a, b) => go(a).and_then(|_| go(b)),
+        Kind::Neg(a) | Kind::Not(a) => go(a),
+        Kind::If(a, b, c) => go(a).and_then(|_| go(b)).and_then(|_| go(c)),
+        Kind::Block(v) => v.iter().try_for_each(|s| known_calls(s, own)),
+    }
+}
+
+fn unknown<'a>(name: &'a str, own: impl Iterator<Item = &'a str>) -> String {
+    format!("unknown function `{name}`{}", builtins::hint(name, own.chain(builtins::names())))
+}
+
+/// A number, point or animated value as an animated value.
+fn as_track(v: &Value) -> Option<Arc<Track>> {
+    Some(match v {
+        Value::Track(t) => t.clone(),
+        Value::Num(n) => Arc::new(Track::Const(vec![*n])),
+        Value::List(l) => match l.as_slice() {
+            [Value::Num(x), Value::Num(y)] => Arc::new(Track::Const(vec![*x, *y])),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 fn arith(op: &str, a: Value, b: Value, line: usize) -> Res<Value> {
     use Value::*;
     if op == "==" || op == "!=" {
@@ -357,6 +424,10 @@ fn arith(op: &str, a: Value, b: Value, line: usize) -> Res<Value> {
                 _ => Bool(x >= y),
             }
         }
+        (Track(_), _) | (_, Track(_)) if matches!(op, "+" | "-" | "*" | "/") => match (as_track(&a), as_track(&b)) {
+            (Some(x), Some(y)) => Track(Arc::new(crate::scene::Track::Calc(op.chars().next().unwrap(), x, y))),
+            _ => return err(line, format!("`{op}` does not work with {} and {}", a.kind(), b.kind())),
+        },
         (Str(x), Str(y)) if op == "+" && x.len() + y.len() > 1_000_000 => {
             return err(line, "the text is too long");
         }

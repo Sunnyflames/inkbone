@@ -52,6 +52,7 @@ const TABLE: &[(&str, &str)] = &[
     ("clip", "name duration fps? loop?"),
     ("pose", "bone rot? x? y? scale_x? scale_y?"),
     ("ik", "bones to bend?"),
+    ("aim", "bone rot?"),
     ("chain", "bones wind? gust? gusts? stiffness? damping? inertia? soften?"),
     // animated values
     ("keys", "keys ease?"),
@@ -145,7 +146,10 @@ impl Args {
         Ok(Args { name, params, v, line })
     }
     fn fail<T>(&self, i: usize, want: &str) -> Res<T> {
-        let found = self.v[i].as_ref().map_or("nothing", |v| v.kind());
+        let found = match &self.v[i] {
+            Some(Value::Str(s)) => format!("the text \"{}\"", s.chars().take(40).collect::<String>()),
+            v => v.as_ref().map_or("nothing", |v| v.kind()).to_string(),
+        };
         err(self.line, format!("{}: `{}` must be {want}, found {found}", self.name, self.params[i]))
     }
     fn say<T>(&self, msg: impl std::fmt::Display) -> Res<T> {
@@ -349,6 +353,16 @@ fn repaint(s: &Arc<Shape>, direct: bool, f: &dyn Fn(&mut Geo)) -> Arc<Shape> {
     })
 }
 
+fn unpainted(s: &Shape) -> usize {
+    match s {
+        Shape::Geo(g) => (g.fill.is_none() && g.stroke.is_none() && g.brush.is_none()) as usize,
+        Shape::Strands(_) => 0,
+        Shape::Group(v) => v.iter().map(|s| unpainted(s)).sum(),
+        Shape::Fx(c, Fx::Inside(o, _)) => unpainted(c) + unpainted(o),
+        Shape::Fx(c, _) => unpainted(c),
+    }
+}
+
 fn rounded(p: &[Point], r: f64) -> BezPath {
     let mut out = BezPath::new();
     let n = p.len();
@@ -421,6 +435,13 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             let shape = a.shape(0)?;
             let n = it.scene.draws.len() + 1;
             let name = a.text(1)?.map_or_else(|| format!("part {n} (line {line})"), str::to_string);
+            let bare = unpainted(&shape);
+            if bare > 0 {
+                it.scene.warnings.push(format!(
+                    "\"{name}\" contains {bare} shape{} without fill, stroke or brush, nothing appears there",
+                    if bare == 1 { "" } else { "s" }
+                ));
+            }
             it.scene.draws.push(Draw { shape, name, z: a.num(2, 0.0)? });
             Value::None
         }
@@ -524,7 +545,11 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
         "shadow" => {
             return fx(Fx::Shadow(a.num(1, 0.0)?, a.num(2, 0.0)?, a.at_least(3, 0.0, 0.0)?, a.color(4, "#0008")?));
         }
-        "clip_to" => return fx(Fx::Clip(a.shape(1)?)),
+        // The stencil only gives its outline, so it needs no paint of its own.
+        "clip_to" => {
+            let solid = Paint::Solid(Rgba([1.0; 4]));
+            return fx(Fx::Clip(repaint(&a.shape(1)?, false, &|g| g.fill = Some(solid.clone()))));
+        }
         "inside" => return fx(Fx::Inside(a.shape(1)?, a.blend(2)?)),
         "shade" => return fx(Fx::Shade(a.paint(1)?, a.blend(2)?)),
         "grain" => {
@@ -612,8 +637,21 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
                     return a.fail(1, "a point or keys of points: keys([(0, (10, 20)), (1, (30, 40))])");
                 }
             };
-            let bend = if a.num(2, 1.0)? < 0.0 { -1.0 } else { 1.0 };
+            // Without a wish the joint keeps bending the way it was drawn.
+            let (p, q) = (&it.scene.bones[bones[0]], &it.scene.bones[bones[1]]);
+            let drawn = (p.tail - p.head).cross(q.tail - q.head);
+            let bend = if a.num(2, drawn)? < 0.0 { -1.0 } else { 1.0 };
+            if it.clip().iks.iter().any(|i| i.bones == bones) {
+                it.scene.warnings.push(format!("line {line}: a second ik for the same bones, the last one wins"));
+            }
             it.clip().iks.push(Ik { bones, x, y, bend });
+            Value::None
+        }
+        "aim" => {
+            for bone in a.bones(0, it)? {
+                let rot = a.val(1, 0.0)?;
+                it.clip().aims.push(Aim { bone, rot });
+            }
             Value::None
         }
         "chain" => {

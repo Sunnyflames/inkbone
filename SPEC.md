@@ -86,8 +86,8 @@ Order matters, each step works on the result so far.
 - `| opacity(v)`, `| blur(r)`, `| blend(mode)` against everything below.
 - `| glow(r, color, strength=1)` light around the shape. `| shadow(x, y, r, color="#0008")`.
 - `| shade(paint, mode="normal")` paints over the shape and keeps its outline. The quickest way to form and light.
-- `| inside(other, mode="normal")` shows `other` only where the shape is: folds, patterns, blurred shadows on a face.
-- `| clip_to(other)` keeps only what lies inside `other`.
+- `| inside(other, mode="normal")` shows the painted shape `other` only where the shape is: folds, patterns, blurred shadows on a face.
+- `| clip_to(other)` keeps only what lies inside the outline of `other`, which needs no paint. A see-through or blurred `other` cuts softly.
 - `| grain(amount=0.08, size=1, seed=1)` texture for cloth, paper, skin.
 
 Modes: `normal multiply screen overlay add softlight`.
@@ -102,6 +102,7 @@ Soft light and shadow: `face | inside(ellipse(...) | fill("#000") | blur(20) | o
 ## Bones
 
 - `bone(name, head, tail, parent)` Place it on the finished drawing, in the resting position. Parents come first.
+  Without a parent it stands on its own, there may be several of these.
 - `shape | bind("arm")` moves with one bone and stays stiff.
 - `shape | bind(["upper", "fore"], sharpness=4)` bends. The nearest bones pull the most, a higher value bends more sharply.
   Gradients and light bend along. Hair: bind to the head and to its chain, so the roots stay in place.
@@ -112,15 +113,18 @@ Soft light and shadow: `face | inside(ellipse(...) | fill("#000") | blur(20) | o
 `clip(name, duration, fps=24, loop=true)` starts a clip. The movements below it belong to it, until the next `clip`.
 Movements above the first clip apply to all clips.
 
-- `pose(bone, rot=0, x=0, y=0, scale_x=1, scale_y=1)` relative to the resting position. `scale_x` runs along the bone.
+- `pose(bone, rot=0, x=0, y=0, scale_x=1, scale_y=1)` relative to the resting position. `x` and `y` run along the page and turn with the parent, `scale_x` runs along the bone.
   `bone` may be a list. Several poses for one bone add up.
-- `ik(bones, to, bend=1)` turns the bones so that the tip of the last one meets the point `to`.
-  `bend` 1 or -1 chooses the side of the elbow. Two bones are exact, more are allowed. For planted feet and reaching hands.
-  With more than one bone in a row, give them from the root to the tip.
+- `ik(bones, to, bend)` turns two or more bones, listed from the root to the tip, so that the tip of the last one meets
+  the point `to`. For feet and reaching hands. The joint bends the way it was drawn. `bend` forces a side: for a leg that
+  points down, `1` moves the knee to the right and `-1` to the left.
+- `aim(bone, rot=0)` keeps a bone at an angle to the page, whatever its parents do. `0` is the resting angle.
+  Keeps a foot level at the end of a leg, or a head upright. Works after `pose` and `ik`.
 - `chain(bones, wind=(0, 0), gust=0.8, gusts=1, stiffness=40, damping=5, inertia=1, soften=0.8)` swings by itself:
   hair, capes, tails, ears. Follows the movement of its parent and the wind.
-  - `wind` 3 to 10 is a breeze. `gust` how much it varies, `gusts` waves per clip.
-  - `stiffness` higher is tighter. `soften` below 1 makes the tip looser than the root. `inertia` how much it lags.
+  - `wind` 2 is a breeze, 10 lifts a cape far up. `gust` how much it varies, `gusts` waves per clip, whole numbers.
+  - `stiffness` higher is tighter and also quicker. A loose chain does not follow fast waves. For a walk of one second
+    `stiffness=130, damping=4, inertia=4, gusts=2` works well. `soften` below 1 makes the tip looser than the root. `inertia` how much it lags.
 
 Animated values work in `pose`, `ik`, `move`, `rot`, `scale`, `opacity`, `blur` and `glow`:
 
@@ -128,6 +132,20 @@ Animated values work in `pose`, `ik`, `move`, `rot`, `scale`, `opacity`, `blur` 
   Eases: `smooth linear in out step back flow`. `flow` passes through all keys without stopping, good for paths.
 - `sine(lo, hi, cycles=1, phase=0)` starts at `lo`, reaches `hi` half a cycle later. `cycles` per clip, `phase` 0 to 1.
 - `noise(lo, hi, cycles=1, seed=0)` calm random movement that repeats with the clip.
+- They can be calculated with: `sine(0, 10) + sine(0, 3, cycles=2)`, `(200, 400) + keys(...)`, `-step * 2`.
+
+A walk on the spot. The planted foot moves back at an even speed, the free one swings forward. `start` shifts the other leg:
+
+```
+def foot(home, start) = home + keys([(i / 12, { p = (i / 12 + start) % 1
+    (lerp(34, -34, p / 0.6), 0) if p < 0.6 else (lerp(-34, 34, (p - 0.6) / 0.4), -20 * sin(pi * (p - 0.6) / 0.4)) })
+    for i in range(13)], ease="linear")
+clip("walk", 1)
+ik(["thigh_near", "shin_near"], foot((200, 400), 0))
+ik(["thigh_far", "shin_far"], foot((208, 398), 0.5))
+aim(["foot_near", "foot_far"])
+pose("body", y=sine(6, 0, cycles=2))   # lowest when both feet touch the ground
+```
 
 Loops: use whole `cycles`, and let `keys` end on the first value at the end of the clip.
 
@@ -141,4 +159,7 @@ Loops: use whole `cycles`, and let `keys` end on the first value at the end of t
 
 1. Large shapes first, look at the picture, then details. Block in, shade, then light.
 2. `inkbone eval hero.ink --out hero.png`, and `--out hero.sheet.png` to judge a movement. `--bones` shows the skeleton.
-3. Read the warnings. `motion` is how much changes per frame, `loop_seam` should not be larger than `motion`.
+3. Read the warnings. `motion` is how much the picture changes from frame to frame (0 to 255, on average), `loop_seam`
+   is how much the end differs from the start, 0 is perfect.
+4. Eight pictures do not show everything. `--moments 24` shows more, `--trace foot` lists the position of a bone in every
+   frame. A planted foot must move by the same distance each time.

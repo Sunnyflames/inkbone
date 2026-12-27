@@ -17,6 +17,10 @@ pub struct Options {
     pub clip: Option<String>,
     pub bones: bool,
     pub jobs: usize,
+    /// Pictures on a contact sheet.
+    pub moments: Option<usize>,
+    /// Bones whose tips are listed for every frame.
+    pub trace: Vec<String>,
     /// Leave out the checks that render the scene.
     pub quick: bool,
 }
@@ -39,6 +43,11 @@ impl Job {
         {
             let all: Vec<_> = scene.clips.iter().map(|c| &*c.name).collect();
             return Err(format!("there is no clip \"{c}\", the script has: {}", all.join(", ")));
+        }
+        for b in &opt.trace {
+            if !scene.bones.iter().any(|x| x.name == *b) {
+                return Err(format!("trace: there is no bone \"{b}\""));
+            }
         }
         let s = opt.scale.unwrap_or(1.0);
         if !(0.01..=16.0).contains(&s) {
@@ -94,13 +103,13 @@ impl Job {
     pub fn sheet(&self, cell: f64) -> Pixmap {
         let clip = self.clip();
         let m = rig::solve(&self.scene, clip);
-        let n = clip.frames().min(8);
+        let n = clip.frames().min(self.opt.moments.unwrap_or(8).clamp(1, 60));
         let last = if clip.looped { clip.frames() } else { clip.frames() - 1 };
         let which: Vec<usize> = (0..n).map(|i| i * last / if clip.looped { n } else { (n - 1).max(1) }).collect();
         let scale = cell / self.scene.width.max(self.scene.height);
         let pics = self.frames(clip, &m, &which, scale);
         let (w, h) = (pics[0].width(), pics[0].height());
-        let cols = n.min(4) as u32;
+        let cols = n.min(if n > 16 { 8 } else { 4 }) as u32;
         let rows = (n as u32).div_ceil(cols);
         let gap = 6;
         let mut out = Pixmap::new(cols * (w + gap) + gap, rows * (h + gap) + gap).unwrap();
@@ -134,9 +143,16 @@ impl Job {
             let png = |p: &Pixmap| p.encode_png().map_err(|e| e.to_string());
             let low = path.to_lowercase();
             if to_dir {
-                for (i, f) in self.all(self.clip())?.iter().enumerate() {
-                    write(&p.join(format!("frame_{i:04}.png")).to_string_lossy(), png(f)?)?;
-                }
+                // Frame by frame, so that long clips do not have to fit into memory.
+                let clip = self.clip();
+                let m = rig::solve(&self.scene, clip);
+                let scale = self.opt.scale.unwrap_or(1.0);
+                parallel(clip.frames(), self.opt.jobs, |i| {
+                    let f = &self.frames(clip, &m, &[i], scale)[0];
+                    write(&p.join(format!("frame_{i:04}.png")).to_string_lossy(), png(f)?)
+                })
+                .into_iter()
+                .collect::<R<()>>()?;
             } else if low.ends_with(".spritesheet.png") {
                 let (sheet, atlas) = self.sprites(&p.file_name().unwrap_or_default().to_string_lossy())?;
                 write(path, png(&sheet)?)?;
@@ -264,14 +280,38 @@ impl Job {
             }
             clips.push(info);
         }
+        let c = self.clip();
+        if self.opt.time > c.duration {
+            warn.push(format!(
+                "time {} lies behind the end of clip \"{}\", showing its last frame",
+                self.opt.time, c.name
+            ));
+        }
         let s = &self.scene;
         json!({
+            "tips": self.trace(),
             "canvas": [s.width as u32, s.height as u32],
             "parts": s.draws.iter().map(|d| &d.name).collect::<Vec<_>>(),
             "bones": s.bones.iter().map(|b| &b.name).collect::<Vec<_>>(),
             "clips": clips,
             "warnings": warn,
         })
+    }
+
+    /// Where the tips of the chosen bones are, frame by frame.
+    fn trace(&self) -> Json {
+        let clip = self.clip();
+        let m = rig::solve(&self.scene, clip);
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        let bones = self.scene.bones.iter().enumerate().filter(|(_, b)| self.opt.trace.contains(&b.name));
+        let rows = bones.map(|(i, b)| {
+            let tips = m.frames[..clip.frames()].iter().map(|f| {
+                let p = f[i] * b.tail;
+                json!([round(p.x), round(p.y)])
+            });
+            (b.name.clone(), Json::Array(tips.collect()))
+        });
+        Json::Object(rows.collect())
     }
 
     fn check_parts(&self, c: &Clip, m: &rig::Motion, small: f64, warn: &mut Vec<String>) {

@@ -79,6 +79,11 @@ pub fn solve(scene: &Scene, clip: &Clip) -> Motion {
             let last = *ik.bones.last().unwrap();
             ik_miss = ik_miss.max((pose[last] * bones[last].tail).distance(goal));
         }
+        for a in &clip.aims {
+            let above = bones[a.bone].parent.map_or(0.0, |p| turn(&pose[p]));
+            local[a.bone].rot = wrap(a.rot.at(t, clip.duration).to_radians() - above);
+            compose(bones, local, pose);
+        }
     };
 
     let mut local = vec![];
