@@ -48,6 +48,9 @@ fn turn(a: &Affine) -> f64 {
     c[1].atan2(c[0])
 }
 
+/// Pixels per second.
+const GUST_SPEED: f64 = 900.0;
+
 struct State {
     angle: Vec<f64>,
     speed: Vec<f64>,
@@ -152,7 +155,10 @@ fn swing(
         let len = (bones[b].tail - bones[b].head).hypot().max(1.0);
         let rest = (bones[b].tail - bones[b].head).atan2();
         // Gusts travel down the chain, so the tips follow the roots.
-        let gust = 1.0 + c.gust * loop_noise(t - i as f64 * 0.12, dur, c.gusts, 3.7);
+        // They also cross the page, and every chain has a little weather of its own.
+        let late = t - i as f64 * 0.12 - c.wind.x.signum() * bones[first].head.x / GUST_SPEED;
+        let own = loop_noise(late, dur, c.gusts + 1.0, 11.0 + first as f64);
+        let gust = 1.0 + c.gust * (0.75 * loop_noise(late, dur, c.gusts, 3.7) + 0.45 * own);
         let push = c.wind.to_vec2() * gust;
         let dir = Vec2::from_angle(rest + s.angle[i]);
         let force = push - acc * (c.inertia / len);

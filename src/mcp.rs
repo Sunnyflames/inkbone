@@ -69,6 +69,9 @@ fn tools() -> Json {
                     "scale": { "type": "number", "description": "Size factor of the files" },
                     "moments": { "type": "integer", "description": "Pictures on a sheet, default 8, up to 60" },
                     "trace": { "type": "array", "items": { "type": "string" }, "description": "Bones whose tip positions are listed for every frame, to check for sliding feet" },
+                    "pixel": { "type": "number", "description": "Pixel art: page pixels per grid cell, for example 6" },
+                    "colors": { "type": "integer", "description": "Number of colours for pixel art, default 24" },
+                    "guide": { "type": "string", "enum": ["golden", "thirds"], "description": "Lines on top to check the composition" },
                     "bones": { "type": "boolean", "description": "Draw the skeleton on top" }
                 }
             }
@@ -160,6 +163,9 @@ fn eval(root: &Path, a: &Json) -> Result<Vec<Json>, String> {
         clip: a["clip"].as_str().map(str::to_string),
         moments: a["moments"].as_u64().map(|n| n as usize),
         trace: strings(&a["trace"]),
+        pixel: a["pixel"].as_f64(),
+        colors: a["colors"].as_u64().map(|n| n as usize),
+        guide: a["guide"].as_str().map(str::to_string),
         bones: a["bones"].as_bool().unwrap_or(false),
         root: Some(root.to_path_buf()),
         ..Default::default()

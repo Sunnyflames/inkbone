@@ -279,3 +279,49 @@ fn names_from_the_spec_work() {
          | inside(other=circle(3, 3, 3) | fill(radial(colors=[\"#000\", \"#fff\"]))) | clip_to(other=circle(5, 5, 5)) | opacity(v=0.5) | draw()",
     );
 }
+
+#[test]
+fn pixel_art_has_a_clean_grid_and_one_palette() {
+    let src = "canvas(120, 90)\npixel(size=6, colors=5, outline=\"#010203\")\n\
+               circle(60, 45, 30) | fill(radial([\"#ffe0a0\", \"#a03020\", \"#201040\"])) | move(sine(-12, 12), 0) | draw()\nclip(\"c\", 1, fps=8)";
+    let mut colors = std::collections::BTreeSet::new();
+    for time in [0.0, 0.25, 0.5, 0.75] {
+        let p = Job::new(src, Options { time, ..Default::default() }).unwrap().still(1.0);
+        assert_eq!((p.width(), p.height()), (120, 90));
+        for y in 0..90 {
+            for x in 0..120 {
+                let c = rgba(&p, x, y);
+                assert_eq!(c, rgba(&p, x / 6 * 6, y / 6 * 6));
+                assert!(c[3] == 0 || c[3] == 255);
+                if c[3] == 255 {
+                    colors.insert(c);
+                }
+            }
+        }
+    }
+    assert!((4..=6).contains(&colors.len()), "{colors:?}");
+    assert!(colors.contains(&[1, 2, 3, 255]));
+    // One pixel per grid cell.
+    let small = Job::new(src, Options::default()).unwrap().still(1.0 / 6.0);
+    assert_eq!((small.width(), small.height()), (20, 15));
+    let red = "canvas(16, 16)\npixel(4, [\"#ff0000\", \"#0000ff\"])\nrect(0, 0, 16, 16) | fill(\"#c02020\") | draw()";
+    assert_eq!(rgba(&still(red), 8, 8), [255, 0, 0, 255]);
+}
+
+#[test]
+fn hair_moves_unevenly_and_in_a_loop() {
+    let src = "canvas(300, 300)\nstrands([(60, 20), (60, 280)], [(240, 20), (240, 280)], count=900, sway=30, colors=[\"#000\", \"#fff\"]) | draw()\nclip(\"c\", 4)";
+    let j = Job::new(src, Options::default()).unwrap();
+    let r = j.report();
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["clips"][0]["loop_seam"].as_f64().unwrap() < 0.01);
+    let at = |time: f64| Job::new(src, Options { time, ..Default::default() }).unwrap().still(1.0);
+    let (a, b) = (at(0.0), at(1.0));
+    let change = |y0: u32, y1: u32| -> u64 {
+        (y0..y1)
+            .flat_map(|y| (0..300).map(move |x| (x, y)))
+            .map(|(x, y)| rgba(&a, x, y)[3].abs_diff(rgba(&b, x, y)[3]) as u64)
+            .sum()
+    };
+    assert!(change(240, 280) > change(20, 60) * 10, "roots stay, tips move");
+}

@@ -11,6 +11,7 @@ use std::sync::Arc;
 const TABLE: &[(&str, &str)] = &[
     // page and scene
     ("canvas", "width height background?"),
+    ("pixel", "size? colors? dither? outline?"),
     ("draw", "shape name? z?"),
     // shapes
     ("rect", "x y width height round?"),
@@ -20,7 +21,7 @@ const TABLE: &[(&str, &str)] = &[
     ("path", "d"),
     ("curve", "points closed?"),
     ("group", "shapes"),
-    ("strands", "inner outer count? width? colors? locks? wave? stray? gather? shine? root? seed?"),
+    ("strands", "inner outer count? width? colors? locks? wave? stray? gather? shine? root? seed? sway? variety?"),
     // paint
     ("fill", "shape paint"),
     ("stroke", "shape paint width?"),
@@ -488,6 +489,24 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
             it.scene.background = if a.v[2].is_some() { Some(a.paint(2)?) } else { None };
             Value::None
         }
+        "pixel" => {
+            let size = a.num(0, 4.0)?;
+            if !(1.0..=256.0).contains(&size) {
+                return a.say("`size` must be between 1 and 256");
+            }
+            let palette: Vec<Rgba> = match &a.v[1] {
+                Some(Value::List(_)) => a.stops(1)?.into_iter().map(|s| s.1).collect(),
+                _ => vec![],
+            };
+            let colors = if palette.is_empty() { a.num(1, 24.0)? } else { palette.len() as f64 };
+            if !(2.0..=256.0).contains(&colors) {
+                return a.say("use 2 to 256 colours");
+            }
+            let outline = if a.v[3].is_some() { Some(a.color(3, "#000")?) } else { None };
+            let dither = a.num(2, 0.0)?.clamp(0.0, 1.0);
+            it.scene.pixel = Some(PixelLook { size, colors: colors as usize, palette, dither, outline });
+            Value::None
+        }
         "draw" => {
             let shape = a.shape(0)?;
             let n = it.scene.draws.len() + 1;
@@ -559,6 +578,8 @@ pub fn call(it: &mut Interp, name: &str, pos: Vec<Value>, named: Vec<(String, Va
                 shine: a.num(9, 1.0)?,
                 root: a.num(10, 0.3)?,
                 seed: a.num(11, 1.0)?,
+                sway: a.at_least(12, 0.0, 0.0)?.min(2000.0),
+                variety: a.num(13, 0.5)?.clamp(0.0, 1.0),
             })))
         }
 

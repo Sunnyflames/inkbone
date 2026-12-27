@@ -1,5 +1,6 @@
 # A witch with white hair. Front view, everything bends with a few bones.
-canvas(900, 1200, linear(90, ["#0b2219", "#1d4a36", "#123125", "#07140e"]))
+# The eyes lie on the upper line of the golden section, the brooch on the lower one (see --guide golden).
+canvas(900, 1404, linear(90, ["#0b2219", "#1d4a36", "#123125", "#07140e"]))
 
 ink = "#081d13"
 moss = "#2f7a50"
@@ -40,10 +41,10 @@ def branch(p, a, l, w, n, s) = {
     branch(q, a - rand(s + 4, 12, 40), l * rand(s + 5, 0.6, 0.8), w * 0.6, n - 1, s * 2.3 + 5),
     branch(m, a + rand(s + 6, -60, 60), l * 0.5, w * 0.45, max(n - 2, 0), s * 1.7 + 8))
 }
-def tree(x, w, color) = path("M" + (x - w) + " 1210 C" + (x - w * 0.4) + " 800 " + (x - w * 0.7) + " 400 " + (x - w * 0.42) + " -10 L" + (x + w * 0.42) + " -10 C" + (x + w * 0.3) + " 400 " + (x + w * 0.8) + " 800 " + (x + w * 1.1) + " 1210 Z") | fill(color)
+def tree(x, w, color) = path("M" + (x - w) + " 1414 C" + (x - w * 0.4) + " 800 " + (x - w * 0.7) + " 400 " + (x - w * 0.42) + " -10 L" + (x + w * 0.42) + " -10 C" + (x + w * 0.3) + " 400 " + (x + w * 0.8) + " 800 " + (x + w * 1.1) + " 1414 Z") | fill(color)
 [tree(x, rand(x, 12, 22), "#1c4634") for x in (175, 300, 560, 790)] | blur(2) | draw("far trees")
-[soft(rand(i, 0, 900), rand(i + 20, 560, 900), rand(i + 40, 200, 340), 45, "#7fc79a26", 30)
-  | move(sine(-25, 25, phase=rand(i + 9)), 0) for i in range(7)] | draw("mist")
+[soft(rand(i, 0, 900), rand(i + 20, 560, 1150), rand(i + 40, 200, 340), 45, "#7fc79a26", 30)
+  | move(sine(-25, 25, phase=rand(i + 9)), 0) for i in range(9)] | draw("mist")
 group(
   tree(48, 46, ink), tree(866, 50, ink),
   [branch((62, 130 + i * 150), rand(i + 3, -50, -10), 95, 13, 4, i * 11 + 2) for i in range(4)],
@@ -52,10 +53,10 @@ group(
 
 # ---- Hair behind the head
 strands([(400, 440), (380, 560), (380, 760), (400, 940)], [(330, 440), (270, 560), (250, 760), (270, 960)],
-        count=500, colors=["#1c3a2c", "#48695a", "#7d9c8a"], locks=6, seed=4)
+        count=500, colors=["#1c3a2c", "#48695a", "#7d9c8a"], locks=6, seed=4, sway=30)
   | bind(["head", "L1", "L2", "L3"]) | draw("hair back left")
 strands([(500, 440), (520, 560), (520, 760), (500, 940)], [(570, 440), (630, 560), (650, 760), (630, 960)],
-        count=500, colors=["#1c3a2c", "#48695a", "#7d9c8a"], locks=6, seed=5)
+        count=500, colors=["#1c3a2c", "#48695a", "#7d9c8a"], locks=6, seed=5, sway=36)
   | bind(["head", "R1", "R2", "R3"]) | draw("hair back right")
 
 # ---- Neck
@@ -67,10 +68,10 @@ path("M404 600 C408 680 404 716 366 744 L450 870 L536 744 C498 716 494 680 498 6
   | bind(["chest", "neck", "head"]) | draw("neck")
 
 # ---- Cloak
-fold = [([(300, 800), (258, 940), (230, 1210)], 30), ([(390, 860), (368, 1000), (350, 1210)], 24),
-        ([(212, 870), (174, 1000), (150, 1210)], 20)]
-path("M392 744 C330 778 214 806 164 900 C120 990 96 1100 84 1210 L816 1210 C806 1100 782 990 738 900 C688 806 572 778 510 744 C500 800 470 836 450 850 C432 836 402 800 392 744 Z")
-  | fill(linear((0, 740), (0, 1200), ["#2a6e4a", "#1a4e36", "#0a2419"]))
+fold = [([(300, 800), (258, 960), (222, 1200), (212, 1414)], 32), ([(390, 860), (366, 1020), (344, 1220), (350, 1414)], 25),
+        ([(212, 870), (170, 1020), (138, 1210), (112, 1414)], 22)]
+path("M392 744 C330 778 214 806 164 900 C108 1010 74 1210 58 1414 L842 1414 C826 1210 794 1010 738 900 C688 806 572 778 510 744 C500 800 470 836 450 850 C432 836 402 800 392 744 Z")
+  | fill(linear((0, 740), (0, 1404), ["#2a6e4a", "#1a4e36", "#0c2a1d", "#071a11"]))
   | inside(both([curve(p) | brush("#03110b", w, start=0.6, end=0) | blur(14) for p, w in fold]) | opacity(0.75))
   | inside(both([curve([q + (-w * 0.8, 0) for q in p]) | brush("#7fd09a", w * 0.4, start=0.8, end=0.3) | blur(8) for p, w in fold]) | opacity(0.4))
   | shade(radial((450, 1030), 420, [fade(light, 0.75), "#5fd06a33", "#0000"]), "softlight")
@@ -99,7 +100,7 @@ group(
 ) | bind("chest") | draw("brooch")
 
 # ---- Face
-blink = keys([(0, 1), (2.6, 1), (2.7, 0.06), (2.8, 1), (6, 1)])
+blink = keys([(0, 1), (2.1, 1), (2.2, 0.06), (2.32, 1), (5.9, 1), (5.98, 0.06), (6.08, 1), (6.2, 0.06), (6.32, 1), (8, 1)])
 def eye(s) = {
   x = 450 + s * 49
   y = 536
@@ -160,11 +161,11 @@ white = ["#3f6151", "#7f9f8e", "#c3d8c8", "#f4fbf0", "#ffffff"]
 def orb_light(h) = h | shade(radial((450, 1030), 330, [fade(light, 0.9), fade(light, 0)]), "multiply")
 strands([(449, 404), (398, 428), (354, 488), (339, 570), (346, 660), (372, 760), (356, 870), (322, 980), (330, 1120)],
         [(444, 398), (330, 408), (262, 474), (232, 580), (214, 700), (184, 820), (194, 940), (156, 1050), (160, 1190)],
-        count=5200, width=1.5, colors=white, locks=11, root=0.8, seed=2)
+        count=5600, width=1.5, colors=white, locks=13, root=0.8, seed=2, sway=46, variety=0.8)
   | bind(["head", "L1", "L2", "L3", "L4"], sharpness=3) | shadow(0, 8, 18, "#04150eaa") | orb_light() | draw("hair left", z=2)
 strands([(451, 404), (503, 428), (547, 488), (561, 570), (556, 660), (528, 750), (546, 860), (580, 970), (566, 1110)],
         [(456, 398), (572, 408), (640, 474), (670, 580), (690, 700), (730, 810), (716, 930), (756, 1040), (744, 1180)],
-        count=5200, width=1.5, colors=white, locks=11, root=0.8, seed=3)
+        count=5600, width=1.5, colors=white, locks=14, root=0.8, seed=3, sway=58, variety=0.8)
   | bind(["head", "R1", "R2", "R3", "R4"], sharpness=3) | shadow(0, 8, 18, "#04150eaa") | orb_light() | draw("hair right", z=2)
 
 # ---- Hat
@@ -207,19 +208,20 @@ group(
 
 # ---- Fireflies
 [{ x = rand(i, 20, 880)
-   y = rand(i + 60, 430, 1180)
+   y = rand(i + 60, 430, 1380)
    r = rand(i + 30, 9, 17)
    circle(x, y, r) | fill(radial([(0, "#fbffe0"), (0.13, "#f0ffc0"), (0.2, fade(light, 0.55)), (1, fade(light, 0))]))
      | move(noise(-30, 30, seed=i), noise(-26, 26, seed=i + 40)) | opacity(sine(0.05, 1, cycles=2 + i % 2, phase=rand(i + 8))) }
- for i in range(34) if abs(rand(i, 20, 880) - 450) > 190 or rand(i + 60, 430, 1180) > 900]
+ for i in range(44) if abs(rand(i, 20, 880) - 450) > 190 or rand(i + 60, 430, 1380) > 1120]
   | draw("fireflies", z=7)
-rect(0, 0, 900, 1200) | fill(radial((450, 620), 860, [(0, "#0000"), (0.5, "#0000"), (1, "#020a06d9")])) | draw("vignette", z=8)
+rect(0, 0, 900, 1404) | fill(radial((450, 690), 960, [(0, "#0000"), (0.5, "#0000"), (1, "#020a06d9")])) | draw("vignette", z=8)
 
 # ---- Movement
-clip("idle", 6)
+clip("idle", 8)
 pose("chest", scale_x=sine(1, 1.012, cycles=2))
-pose("head", rot=sine(-1.6, 1.6), y=sine(0, 2, cycles=2))
-pose("hat", rot=sine(0.8, -0.8, phase=0.1))
-chain(["tip"], wind=(5, 0), stiffness=60)
-chain(["L1", "L2", "L3", "L4"], wind=(2, 0), gust=1.8, stiffness=45)
-chain(["R1", "R2", "R3", "R4"], wind=(2, 0), gust=1.8, stiffness=45)
+pose("head", rot=1.2 + noise(-2, 2, cycles=2, seed=5), y=sine(0, 2, cycles=2, phase=0.15))
+pose("hat", rot=noise(-1, 1, cycles=2, seed=9))
+chain(["tip"], wind=(5, 0), stiffness=60, gusts=3)
+# The wind comes from the left: it presses one side against her and lifts the other.
+chain(["L1", "L2", "L3", "L4"], wind=(1.8, 0), gust=1.4, gusts=2, stiffness=40, damping=5)
+chain(["R1", "R2", "R3", "R4"], wind=(3, -0.3), gust=1.1, gusts=2, stiffness=36, damping=5)

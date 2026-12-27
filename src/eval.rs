@@ -80,6 +80,7 @@ pub fn run(src: &str) -> Result<Scene, String> {
             bones: vec![],
             clips: vec![],
             warnings: vec![],
+            pixel: None,
         },
         open_clip: false,
         shared: Clip::default(),

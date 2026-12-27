@@ -1,8 +1,8 @@
 //! One run: script in, pictures and a short report out. Shared by the command line and the MCP server.
 
 use crate::render::{Frame, painted, pixel_size};
-use crate::scene::{Clip, Scene};
-use crate::{eval, rig};
+use crate::scene::{Clip, PixelLook, Scene};
+use crate::{eval, pixel, rig};
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +16,11 @@ pub struct Options {
     pub scale: Option<f64>,
     pub clip: Option<String>,
     pub bones: bool,
+    /// Pixel art for any script: size of a pixel and number of colours.
+    pub pixel: Option<f64>,
+    pub colors: Option<usize>,
+    /// `golden` or `thirds`.
+    pub guide: Option<String>,
     pub jobs: usize,
     /// Pictures on a contact sheet.
     pub moments: Option<usize>,
@@ -31,6 +36,7 @@ type R<T> = Result<T, String>;
 
 pub struct Job {
     pub scene: Scene,
+    palette: std::sync::OnceLock<pixel::Palette>,
     opt: Options,
 }
 
@@ -39,7 +45,27 @@ const MAX_PIXELS: u64 = 400_000_000;
 
 impl Job {
     pub fn new(src: &str, opt: Options) -> R<Job> {
-        let scene = eval::run(src)?;
+        let mut scene = eval::run(src)?;
+        if opt.pixel.is_some_and(|s| !(1.0..=256.0).contains(&s)) || opt.colors.is_some_and(|n| !(2..=256).contains(&n))
+        {
+            return Err("pixel must be between 1 and 256, colors between 2 and 256".into());
+        }
+        if let Some(size) = opt.pixel {
+            let plain = PixelLook { size, colors: 24, palette: vec![], dither: 0.0, outline: None };
+            scene.pixel.get_or_insert(plain).size = size;
+        }
+        if let (Some(n), Some(p)) = (opt.colors, &mut scene.pixel) {
+            p.colors = n;
+            p.palette.clear();
+        }
+        if let Some(p) = &scene.pixel
+            && scene.width.max(scene.height) * pixel::FINER as f64 / p.size > 16384.0
+        {
+            return Err("pixel: the grid is too fine for a page of this size, use a larger size".into());
+        }
+        if opt.guide.as_ref().is_some_and(|g| g != "golden" && g != "thirds") {
+            return Err("guide must be golden or thirds".into());
+        }
         if let Some(c) = &opt.clip
             && !scene.clips.iter().any(|x| x.name == *c)
         {
@@ -68,7 +94,7 @@ impl Job {
         if w > 16384.0 || h > 16384.0 {
             return Err(format!("{w} x {h} pixels are too large, 16384 is the limit"));
         }
-        Ok(Job { scene, opt })
+        Ok(Job { scene, opt, palette: Default::default() })
     }
 
     fn clip(&self) -> &Clip {
@@ -81,9 +107,19 @@ impl Job {
     }
 
     fn frames(&self, clip: &Clip, m: &rig::Motion, which: &[usize], scale: f64) -> Vec<Pixmap> {
+        let scale = self.real_scale(scale);
+        let palette = self.scene.pixel.as_ref().map(|l| self.palette(l));
         parallel(which.len(), self.opt.jobs, |i| {
             let f = self.frame(clip, m, which[i], scale);
-            let mut p = f.render();
+            let mut p = match (&self.scene.pixel, palette) {
+                (Some(l), Some(pal)) => {
+                    pixel::paint(&self.grid(clip, m, which[i], l), l, pal, (scale * l.size).round() as u32)
+                }
+                _ => f.render(),
+            };
+            if let Some(g) = &self.opt.guide {
+                f.draw_guide(g == "golden", &mut p);
+            }
             if self.opt.bones {
                 f.draw_bones(&mut p);
             }
@@ -91,8 +127,33 @@ impl Job {
         })
     }
 
+    /// Pixel art only grows in whole steps, otherwise its pixels would differ in size.
+    fn real_scale(&self, scale: f64) -> f64 {
+        self.scene.pixel.as_ref().map_or(scale, |l| (scale * l.size).round().max(1.0) / l.size)
+    }
+
+    fn grid(&self, clip: &Clip, m: &rig::Motion, i: usize, l: &PixelLook) -> pixel::Grid {
+        pixel::Grid::gather(&self.frame(clip, m, i, pixel::FINER as f64 / l.size).render())
+    }
+
+    /// One palette for all frames of all clips.
+    fn palette(&self, l: &PixelLook) -> &pixel::Palette {
+        self.palette.get_or_init(|| {
+            if !l.palette.is_empty() {
+                return pixel::Palette::fixed(&l.palette);
+            }
+            let mut grids = vec![];
+            for c in self.scene.clips.iter().take(12) {
+                let m = rig::solve(&self.scene, c);
+                let which = pixel::moments(c.frames());
+                grids.extend(parallel(which.len(), self.opt.jobs, |i| self.grid(c, &m, which[i], l)));
+            }
+            pixel::Palette::choose(&grids, l.colors)
+        })
+    }
+
     fn guard(&self, frames: usize, scale: f64) -> R<()> {
-        let (w, h) = pixel_size(&self.scene, scale);
+        let (w, h) = pixel_size(&self.scene, self.real_scale(scale));
         let need = w as u64 * h as u64 * frames as u64;
         if need > MAX_PIXELS {
             let fit = scale * (MAX_PIXELS as f64 / need as f64).sqrt();
@@ -204,7 +265,7 @@ impl Job {
 
     /// All clips in one picture. Every cell has the same size, cut to what is painted in any frame.
     fn sprites(&self, image: &str) -> R<(Pixmap, Json)> {
-        let scale = self.opt.scale.unwrap_or(1.0);
+        let scale = self.real_scale(self.opt.scale.unwrap_or(1.0));
         let clips: Vec<&Clip> = match &self.opt.clip {
             Some(_) => vec![self.clip()],
             None => self.scene.clips.iter().collect(),

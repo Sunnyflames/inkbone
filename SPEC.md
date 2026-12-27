@@ -44,6 +44,10 @@ pose("fore", rot=sine(-25, 25, cycles=2))
 ## Page and parts
 
 - `canvas(width, height, background)` Without a background the page is transparent, as needed for sprites.
+- `pixel(size=4, colors=24, dither=0, outline)` turns everything into pixel art. `size` page pixels become one grid cell.
+  `colors` is a number, or a list of colours as a fixed palette. The palette is the same in all frames, nothing flickers.
+  `dither` 0 to 1 mixes neighbouring colours in a pattern. `outline` a colour for a line around the figure.
+  Use a lower `fps` such as 12 for the classic look. `--scale 1/size` (for example 0.25) writes one pixel per grid cell.
 - `shape | draw(name, z=0)` puts a part on the page. Later parts lie on top, a higher `z` lies above a lower one.
   Nothing appears without `draw`. Name the parts, warnings use the name.
 
@@ -57,6 +61,9 @@ pose("fore", rot=sine(-25, 25, cycles=2))
   Fills the space between two guide lines. Each guide is a list of points from the root to the tip, both run the same way.
   - `colors` from dark to light. `locks=9` bundles, `gather=0.95` how far each bundle runs into a point (0 = straight cut).
   - `wave=3` wobble in pixels, `stray=0.04` share of loose hairs, `shine=1` light bands, `root=0.3` shadow at the roots, `seed=1`.
+  - `variety=0.5` 0 is a comb, 1 is unruly: thick and thin locks, short and long, leaning over each other.
+  - `sway=0` wind inside the hair: how far the tips drift in pixels, 30 to 60 for long hair on a page of 900. Every lock
+    gets its own delay and pace. `chain` moves the whole mass, `sway` the single locks, natural hair needs both.
   - Brings its own paint, `fill` does not apply.
 
 ## Paint
@@ -163,3 +170,16 @@ Loops: use whole `cycles`, and let `keys` end on the first value at the end of t
    is how much the end differs from the start, 0 is perfect.
 4. Eight pictures do not show everything. `--moments 24` shows more, `--trace foot` lists the position of a bone in every
    frame. A planted foot must move by the same distance each time.
+
+## Looking natural
+
+Even spacing, equal sizes and equal timing look mechanical. What helps:
+
+- Sizes in groups: one large, a few medium, many small. Not five equal ones.
+- S-curves instead of straight or evenly bent lines. Shapes overlap.
+- Break the symmetry: tilt the head by a degree or two, let the wind come from one side.
+- Different timing: root first, tip last. `noise` for calm movement, `sine` only for breathing or machines.
+  Never the same `phase` and `cycles` for two parts side by side, give each its own `seed`.
+- Steps of the golden ratio never repeat: `phase=(i * 0.618) % 1`, leaves around a stem with `rot(i * 137.5)`.
+- The golden section is a good place for what matters, for example the eyes at 0.382 of the height.
+  `--guide golden` or `--guide thirds` draws the lines.

@@ -2,13 +2,17 @@
 
 Draw, rig and animate 2D figures from one text file. Built for AI agents, usable by anyone with a terminal.
 
-<img src="docs/witch.webp" width="480" alt="A green witch with long white hair that moves in the wind, holding a glowing orb">
+<img src="docs/witch-wind.webp" width="480" alt="A green witch with long white hair that moves in the wind, holding a glowing orb">
 
 The witch above is one text file: [examples/witch.ink](examples/witch.ink), 13 bones, no picture used.
 
-<img src="docs/ranger.webp" width="300" alt="A small forest ranger with a hooded cape, walking">
+<img src="docs/ranger-walk.webp" width="300" alt="A small forest ranger with a hooded cape, walking">
 
 This [ranger](examples/ranger.ink) was made by an AI agent that knew nothing but the output of `inkbone spec`.
+
+Any script can become pixel art, with one line in it or with `--pixel 6`:
+
+<img src="docs/witch-pixel.webp" width="450" alt="The same witch as animated pixel art"> <img src="docs/ranger-pixel.webp" width="300" alt="The ranger as a pixel art sprite">
 
 inkbone is a single program without a window. You describe shapes, bones and movement in a script, it writes a
 picture, a sprite sheet for your game, or an animation. An agent can look at the result and improve the script.

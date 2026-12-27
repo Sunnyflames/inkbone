@@ -100,10 +100,10 @@ impl<'a> Frame<'a> {
                 let points = (0..=24).flat_map(|k| {
                     let s = k as f64 / 24.0;
                     let (a, b) = (spline(&h.inner, s), spline(&h.outer, s));
-                    [-0.1, 0.2, 0.5, 0.8, 1.1].map(|u| self.map(maps, a.lerp(b, u)))
+                    [-0.4, 0.2, 0.5, 0.8, 1.4].map(|u| self.map(maps, a.lerp(b, u)))
                 });
                 let b = points.map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b))?;
-                let r = (h.wave.abs() * 7.0 + h.width + 24.0) * self.local_scale(maps) + 2.0;
+                let r = (h.wave.abs() * 7.0 + h.width + 24.0 + h.sway * 2.0) * self.local_scale(maps) + 2.0;
                 b.is_finite().then(|| b.inflate(r, r))
             }
             Shape::Group(v) => v.iter().filter_map(|s| self.reach(s, maps)).reduce(|a, b| a.union(b)),
@@ -410,32 +410,129 @@ impl<'a> Frame<'a> {
 
     fn strands(&self, h: &Strands, maps: &Maps, out: &mut Layer) {
         const STEPS: usize = 18;
+        const TUFTS: f64 = 4.0;
+        let var = h.variety;
+        let soft = |x: f64| x * x * (3.0 - 2.0 * x);
         // Locks: uneven in width and length, each one gathers into a tip.
         let mut edges = vec![0.0];
         for i in 0..h.locks {
-            edges.push(edges[i] + 0.5 + hash(h.seed + i as f64 * 1.7) * 1.3);
+            let r = hash(h.seed + i as f64 * 1.7);
+            // Few thick ones, many thin ones.
+            edges.push(edges[i] + (0.5 + r * 1.3) * (1.0 - var) + (0.3 + 2.4 * r * r) * var);
         }
         let total = edges[h.locks];
-        let lock = |i: usize| {
-            let r = |k: f64| hash(h.seed * 3.1 + i as f64 * 5.3 + k);
-            (edges[i] / total, edges[i + 1] / total, 0.8 + r(0.1) * 0.2, r(0.2) * 0.3 - 0.15)
+        struct Lock {
+            a: f64,
+            b: f64,
+            len: f64,
+            light: f64,
+            lean: f64,
+            curl: f64,
+            phase: f64,
+        }
+        let locks: Vec<Lock> = (0..h.locks)
+            .map(|i| {
+                let r = |k: f64| hash(h.seed * 3.1 + i as f64 * 5.3 + k);
+                Lock {
+                    a: edges[i] / total,
+                    b: edges[i + 1] / total,
+                    len: 1.0 - (0.2 + 0.18 * var) * (1.0 - r(0.1)),
+                    light: r(0.2) * 0.3 - 0.15,
+                    lean: (r(0.3) - 0.5) * 0.42 * var,
+                    curl: (r(0.4) - 0.5) * 0.16 * var,
+                    // Steps of the golden ratio: neighbours never move or bend alike, and nothing repeats.
+                    phase: (hash(h.seed) + i as f64 * 0.618_033_988_75).fract(),
+                }
+            })
+            .collect();
+        let gather = |s: f64| 1.0 - soft(((s - 0.4) / 0.6).clamp(0.0, 1.0)) * h.gather;
+        // Where a hair lies at rest. Locks lean and curl on their own, so some cross in front of others.
+        let place = |l: &Lock, u: f64, s: f64| {
+            let u = u + l.lean * s * s + l.curl * s * (s * 7.0 + l.phase * std::f64::consts::TAU).sin();
+            spline(&h.inner, s).lerp(spline(&h.outer, s), u)
         };
-        let gather = |s: f64| {
-            let x = ((s - 0.4) / 0.6).clamp(0.0, 1.0);
-            1.0 - x * x * (3.0 - 2.0 * x) * h.gather
+        // The wind. A gust reaches the roots first and runs down, light ends answer late and strongest.
+        let beats = (self.dur * 0.45).round().max(1.0);
+        let blow = |l: &Lock, tuft: f64, s: f64| {
+            if h.sway == 0.0 {
+                return Vec2::ZERO;
+            }
+            let n = |late: f64, cycles: f64, seed: f64| loop_noise(self.t - late, self.dur, cycles, seed);
+            let mid = (l.a + l.b) / 2.0;
+            let breeze = n(s * 0.5 + mid * 0.35, (beats * 0.5).max(1.0), 3.7);
+            // Calm between the gusts, lively inside of them.
+            let force = 0.45 + 0.55 * soft((breeze * 0.9 + 0.5).clamp(0.0, 1.0));
+            let own = n(s * 0.8 + l.phase * 1.5, beats + (l.phase * 3.0).floor(), h.seed + l.phase * 97.0);
+            let small = n(s * 0.6, beats * 2.0 + 1.0, h.seed + l.phase * 53.0 + tuft * 3.3);
+            let d = breeze * 0.5 + force * (own * 0.7 + small * 0.3 * s);
+            let d = d * h.sway * s.powf(1.7) * (0.7 + 0.6 * hash(l.phase * 31.0));
+            // What goes sideways also comes up a little, hair does not get longer.
+            Vec2::new(d, -d.abs() * 0.18)
         };
-        let place = |u: f64, s: f64| spline(&h.inner, s).lerp(spline(&h.outer, s), u);
-        let dark = h.colors[0];
 
-        // A dark bed below, so that no gaps show between the strands.
-        for i in 0..h.locks {
-            let (a, b, len, _) = lock(i);
-            let mid = (a + b) / 2.0;
-            let half = (b - a) / 2.0 + 0.012;
+        let mut order: Vec<usize> = (0..h.locks).collect();
+        if var > 0.0 {
+            order.sort_by(|a, b| hash(h.seed + *a as f64 * 9.1).total_cmp(&hash(h.seed + *b as f64 * 9.1)));
+        }
+        let hair_of = |n: usize, k: f64| hash(h.seed * 17.0 + n as f64 * 13.37 + k * 0.618);
+        let mut members = vec![vec![]; h.locks];
+        let mut loose = vec![];
+        for n in 0..h.count {
+            let pick = hair_of(n, 1.0);
+            let i = (0..h.locks).find(|i| pick <= edges[i + 1] / total).unwrap_or(h.locks - 1);
+            if hair_of(n, 3.0) < h.stray { loose.push((n, i)) } else { members[i].push((n, i)) }
+        }
+
+        let size = self.local_scale(maps);
+        let draw = |(n, i): (usize, usize), stray: bool, out: &mut Layer| {
+            let r = |k: f64| hair_of(n, k);
+            let l = &locks[i];
+            let u = r(2.0);
+            let end = l.len * (0.82 + 0.2 * r(4.0));
+            let from = if r(5.0) < 0.3 { 0.5 * r(6.0) * end } else { 0.0 };
+            let amp = if stray { h.wave * (2.0 + 4.0 * r(7.0)) + 6.0 } else { h.wave * r(7.0) };
+            let phase = r(8.0) * std::f64::consts::TAU;
+            // A lock ends in several small tips, not in one.
+            let tuft = (u * TUFTS).floor();
+            let tip = (tuft + 0.5) / TUFTS;
+            let mut line = [Point::ZERO; STEPS + 1];
+            let mut ats = [0.0; STEPS + 1];
+            for (k, (p, at)) in line.iter_mut().zip(&mut ats).enumerate() {
+                let s = from + (end - from) * k as f64 / STEPS as f64;
+                let (g, split) =
+                    if stray { (1.0, 0.0) } else { (gather(s / l.len), soft(((s - 0.45) / 0.55).max(0.0))) };
+                let u = u + (tip - u) * split * 0.7 * var;
+                let g = g + (1.0 - g) * split * 0.45 * var;
+                let x = (l.a + l.b) / 2.0 + (u - 0.5) * (l.b - l.a) * g * 1.12;
+                let w = amp * s * (s * 9.0 + phase).sin();
+                let wind = blow(l, if stray { r(11.0) * 40.0 } else { tuft }, s);
+                *p = self.map(maps, place(l, x, s) + Vec2::new(w, w * 0.25) + wind);
+                *at = s;
+            }
+            // Light: bright on the bulge of each lock, dark between locks, with bands along the fall.
+            let tone = |s: f64| {
+                let bulge = (u * std::f64::consts::PI).sin();
+                let band = (s * 13.0 + l.a * 19.0 + h.seed).sin();
+                let root = h.root * (1.0 - s / 0.14).clamp(0.0, 1.0);
+                0.32 + l.light + 0.42 * bulge + 0.22 * h.shine * band + 0.09 * (u * 17.0 + l.a * 40.0).sin() - root
+                    + (r(9.0) - 0.5) * 0.18
+            };
+            let alpha = if stray { 0.55 } else { 0.85 };
+            let w = h.width * (0.5 + r(10.0)) * size;
+            hair(&mut out.p, &line, |k| {
+                let c = ramp(&h.colors, tone(ats[k]));
+                (w * (1.0 - 0.75 * (k as f64 / STEPS as f64).powi(3)), c.0.map(|v| v * 255.0), alpha)
+            });
+        };
+        let bed = |i: usize, out: &mut Layer| {
+            // A dark bed below each lock closes the gaps and sets it off from the ones behind.
+            let l = &locks[i];
+            let half = (l.b - l.a) / 2.0 + 0.012;
             let side = |sign: f64| {
                 (0..=30).map(move |k| k as f64 / 30.0).map(move |s| {
-                    let u = (mid + sign * half * gather(s)).clamp(0.0, 1.0);
-                    place(u, s * len)
+                    let u = (l.a + l.b) / 2.0 + sign * half * gather(s);
+                    let s = s * l.len;
+                    place(l, u, s) + blow(l, 0.0, s)
                 })
             };
             let mut p = BezPath::new();
@@ -446,50 +543,42 @@ impl<'a> Frame<'a> {
             p.close_path();
             if let Some(p) = skia_path(&p) {
                 let paint = tiny_skia::Paint {
-                    shader: Shader::SolidColor(dark.skia(1.0)),
+                    shader: Shader::SolidColor(h.colors[0].skia(1.0)),
                     anti_alias: true,
                     ..Default::default()
                 };
                 out.p.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
             }
+        };
+        if var == 0.0 {
+            order.iter().for_each(|i| bed(*i, out));
         }
-
-        let size = self.local_scale(maps);
-        for n in 0..h.count {
-            let r = |k: f64| hash(h.seed * 17.0 + n as f64 * 13.37 + k * 0.618);
-            let pick = r(1.0);
-            let i = (0..h.locks).find(|i| pick <= edges[i + 1] / total).unwrap_or(h.locks - 1);
-            let (a, b, len, light) = lock(i);
-            let u = r(2.0);
-            let stray = r(3.0) < h.stray;
-            let end = len * (0.82 + 0.2 * r(4.0));
-            let from = if r(5.0) < 0.3 { 0.5 * r(6.0) * end } else { 0.0 };
-            let amp = if stray { h.wave * (2.0 + 4.0 * r(7.0)) + 6.0 } else { h.wave * r(7.0) };
-            let phase = r(8.0) * std::f64::consts::TAU;
-            let mut line = [Point::ZERO; STEPS + 1];
-            let mut ats = [0.0; STEPS + 1];
-            for (k, (p, at)) in line.iter_mut().zip(&mut ats).enumerate() {
-                let s = from + (end - from) * k as f64 / STEPS as f64;
-                let g = if stray { 1.0 } else { gather(s / len) };
-                let x = (a + b) / 2.0 + (u - 0.5) * (b - a) * g * 1.12;
-                let w = amp * s * (s * 9.0 + phase).sin();
-                *p = self.map(maps, place(x, s) + Vec2::new(w, w * 0.25));
-                *at = s;
+        for i in order {
+            if var > 0.0 {
+                bed(i, out);
             }
-            // Light: bright on the bulge of each lock, dark between locks, with bands along the fall.
-            let tone = |s: f64| {
-                let bulge = (u * std::f64::consts::PI).sin();
-                let band = (s * 13.0 + a * 19.0 + h.seed).sin();
-                let root = h.root * (1.0 - s / 0.14).clamp(0.0, 1.0);
-                0.32 + light + 0.42 * bulge + 0.22 * h.shine * band + 0.09 * (u * 17.0 + a * 40.0).sin() - root
-                    + (r(9.0) - 0.5) * 0.18
-            };
-            let alpha = if stray { 0.55 } else { 0.85 };
-            let w = h.width * (0.5 + r(10.0)) * size;
-            hair(&mut out.p, &line, |k| {
-                let c = ramp(&h.colors, tone(ats[k]));
-                (w * (1.0 - 0.75 * (k as f64 / STEPS as f64).powi(3)), c.0.map(|v| v * 255.0), alpha)
-            });
+            members[i].iter().for_each(|m| draw(*m, false, out));
+        }
+        loose.iter().for_each(|m| draw(*m, true, out));
+    }
+
+    /// Lines that help to place things: thirds, or the golden section with its spiral centres.
+    pub fn draw_guide(&self, golden: bool, out: &mut Pixmap) {
+        let (w, h) = (out.width() as f32, out.height() as f32);
+        let near = if golden { 0.381_966 } else { 1.0 / 3.0 };
+        let mut rect = |x: f32, y: f32, w: f32, h: f32, c: [u8; 4]| {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+            if let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+                out.fill_rect(r, &paint, Transform::identity(), None);
+            }
+        };
+        let t = (w.max(h) / 500.0).max(1.0);
+        for f in [near, 1.0 - near] {
+            for (d, c) in [(t, [0, 0, 0, 120]), (0.0, [255, 210, 60, 230])] {
+                rect(w * f - t / 2.0 + d, 0.0, t, h, c);
+                rect(0.0, h * f - t / 2.0 + d, w, t, c);
+            }
         }
     }
 

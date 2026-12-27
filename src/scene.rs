@@ -252,6 +252,17 @@ pub struct Geo {
 }
 
 #[derive(Clone, Debug)]
+pub struct PixelLook {
+    /// Page pixels per grid cell.
+    pub size: f64,
+    pub colors: usize,
+    /// A fixed palette instead of an automatic one.
+    pub palette: Vec<Rgba>,
+    pub dither: f64,
+    pub outline: Option<Rgba>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Strands {
     pub inner: Vec<Point>,
     pub outer: Vec<Point>,
@@ -265,6 +276,10 @@ pub struct Strands {
     pub shine: f64,
     pub root: f64,
     pub seed: f64,
+    /// How far the tips drift in the wind, in pixels.
+    pub sway: f64,
+    /// 0: all locks alike, 1: thick and thin, short and long, crossing each other.
+    pub variety: f64,
 }
 
 #[derive(Debug)]
@@ -358,6 +373,7 @@ pub struct Scene {
     pub bones: Vec<Bone>,
     pub clips: Vec<Clip>,
     pub warnings: Vec<String>,
+    pub pixel: Option<PixelLook>,
 }
 
 /// Point on a smooth curve through all points, `s` from 0 to 1.
